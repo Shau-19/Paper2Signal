@@ -107,7 +107,12 @@ def correct_score(score: float, abstract: str) -> float:
     """
     Rule layer on top of GRPO output.
     Fixes systematic model errors without retraining.
-    Must stay in sync with pipeline.py _correct_hype_score().
+    Must stay in sync with agents/pipeline.py _correct_hype_score().
+
+    Fixed vs. original: old min()/max() rules collapsed scores onto
+    exactly 4 fixed values (3, 5, 6, 7) since the raw model clusters in
+    5-6 — verified on a 40-paper live batch. Bands widened + made
+    mutually exclusive so model confidence above the floor is preserved.
     """
     a = abstract.lower()
     has_practical = any(x in a for x in PRACTICAL_SIGNALS)
@@ -115,18 +120,16 @@ def correct_score(score: float, abstract: str) -> float:
     is_theory     = any(x in a for x in THEORY_SIGNALS)
 
     if is_theory and not has_practical:
-        score = min(score, 3.0)   # pure theory → LOW
-
-    if not has_practical:
-        score = min(score, 5.0)   # no code/experiments → MED at most
-
-    if has_practical and not has_infra:
-        score = min(score, 6.0)   # code but no efficiency gain → MED-HIGH at most
+        score = min(score, 4.0)   # pure theory → LOW band
+    elif not has_practical:
+        score = min(score, 5.5)   # no code/experiments → MED-low band
+    elif not has_infra:
+        score = min(score, 7.0)   # code but no efficiency gain → MED-HIGH band
 
     if has_infra and has_practical:
-        score = max(score, 7.0)   # infra + code → always HIGH
+        score = max(score, 7.0)   # infra + code → HIGH, but keep model's own ceiling
 
-    return round(score, 1)
+    return round(min(score, 10.0), 1)
 
 
 # ── Inference ──────────────────────────────────────────

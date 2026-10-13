@@ -2,8 +2,9 @@
 PaperSignal — LLM Router
 
 Priority chain:
-  Agent 1 & 3  → Groq Llama-3.3-70b           (fast, free, with retry)
-  Agent 2      → DeepSeek-R1 via HF router     (reasoning)
+  Agent 1 & 3  → Groq openai/gpt-oss-120b      (fast, free, with retry)
+  Agent 2      → DeepSeek direct API,           (reasoning)
+                 falls back to DeepSeek via HF router
   Agent 4      → Sentinel local port 8001       (GRPO hype detection)
   Direct       → OpenAI GPT-4o-mini            (when model_pref="openai")
   Fallback     → OpenAI GPT-4o-mini            (when all else fails)
@@ -12,6 +13,8 @@ Changes vs previous:
   - ModelType.OPENAI added for direct model selection
   - Groq: exponential backoff retry on 429 (rate limit)
   - Groq: 3 attempts max before falling back to OpenAI
+  - Agent 2: direct DeepSeek API (deepseek-flash) preferred over the HF
+    router — lower latency, no router queueing. HF router kept as fallback.
 """
 
 import asyncio
@@ -30,6 +33,7 @@ logger = logging.getLogger(__name__)
 GROQ_URL      = "https://api.groq.com/openai/v1/chat/completions"
 OPENAI_URL    = "https://api.openai.com/v1/chat/completions"
 HF_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions"
+DEEPSEEK_URL  = "https://api.deepseek.com/chat/completions"
 
 
 class ModelType(str, Enum):
@@ -144,9 +148,54 @@ async def _call_groq(system: str, user: str, max_retries: int = 3) -> Optional[s
     return None
 
 
-# ── Agent 2: DeepSeek-R1 via HF Router ───────────────────────────────────────
+# ── Agent 2: DeepSeek-R1 — direct API (preferred), HF router (fallback) ──────
 
-async def _call_deepseek(system: str, user: str) -> Optional[str]:
+async def _call_deepseek_direct(system: str, user: str) -> Optional[str]:
+    """Direct DeepSeek API — OpenAI-compatible, lower latency than the HF router."""
+    if not settings.DEEPSEEK_API_KEY:
+        logger.warning("[DeepSeek/Direct] DEEPSEEK_API_KEY not set — skipping direct API, trying HF router")
+        return None
+
+    logger.info(f"[DeepSeek/Direct] Attempting call (key len={len(settings.DEEPSEEK_API_KEY)}, "
+                f"model={settings.DEEPSEEK_MODEL})")
+    try:
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            resp = await client.post(
+                DEEPSEEK_URL,
+                headers={"Authorization": f"Bearer {settings.DEEPSEEK_API_KEY}"},
+                json={
+                    "model":       settings.DEEPSEEK_MODEL,
+                    "messages":    [
+                        {"role": "system", "content": system},
+                        {"role": "user",   "content": user},
+                    ],
+                    "max_tokens":  settings.LLM_MAX_TOKENS,
+                    "temperature": 0.3,
+                    # Scoring is structured JSON output, not a task that needs
+                    # chain-of-thought. In thinking mode, deepseek-flash can
+                    # burn the entire max_tokens budget on hidden reasoning
+                    # tokens and return empty content (finish_reason="length")
+                    # — confirmed via direct API testing. Non-thinking mode is
+                    # faster, cheaper, and reliably returns the final answer.
+                    "thinking":    {"type": "disabled"},
+                },
+            )
+            if resp.status_code == 200:
+                content = resp.json()["choices"][0]["message"]["content"]
+                if not content:
+                    finish_reason = resp.json()["choices"][0].get("finish_reason", "unknown")
+                    logger.warning(f"[DeepSeek/Direct] Empty content (finish_reason={finish_reason})")
+                    return None
+                logger.info(f"[DeepSeek/Direct] Success ({len(content)} chars)")
+                return content.strip()
+            logger.warning(f"[DeepSeek/Direct] {resp.status_code}: {resp.text[:300]}")
+    except Exception as e:
+        logger.warning(f"[DeepSeek/Direct] Failed: {type(e).__name__}: {e}")
+    return None
+
+
+async def _call_deepseek_hf(system: str, user: str) -> Optional[str]:
+    """DeepSeek-R1-Distill-Llama-8B via HF router — fallback if direct API is unset/fails."""
     if not settings.HF_API_KEY:
         return None
     try:
@@ -167,13 +216,22 @@ async def _call_deepseek(system: str, user: str) -> Optional[str]:
             if resp.status_code == 200:
                 content = resp.json()["choices"][0]["message"]["content"]
                 if content is None:
-                    logger.warning("[DeepSeek] Response content is None")
+                    logger.warning("[DeepSeek/HF] Response content is None")
                     return None
                 return content.strip()
-            logger.warning(f"[DeepSeek] {resp.status_code}: {resp.text[:150]}")
+            logger.warning(f"[DeepSeek/HF] {resp.status_code}: {resp.text[:150]}")
     except Exception as e:
-        logger.warning(f"[DeepSeek] Failed: {e}")
+        logger.warning(f"[DeepSeek/HF] Failed: {e}")
     return None
+
+
+async def _call_deepseek(system: str, user: str) -> Optional[str]:
+    """Try direct DeepSeek API first, fall back to the HF router."""
+    result = await _call_deepseek_direct(system, user)
+    if result:
+        return result
+    logger.info("[DeepSeek] Direct API unavailable → HF router fallback")
+    return await _call_deepseek_hf(system, user)
 
 
 # # ── Agent 4: Sentinel — local GRPO model on port 8001 ────────────────────────

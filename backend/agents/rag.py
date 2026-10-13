@@ -247,7 +247,12 @@ async def _arxiv_live_retrieve(query: str, n: int = 5) -> list[dict]:
         import arxiv as arxiv_lib
 
         def _sync_search():
-            client = arxiv_lib.Client(page_size=n, delay_seconds=3.0, num_retries=2)
+            # delay_seconds/num_retries kept low — ArXiv's API has been
+            # observed returning 429/503 under load, and arxiv.Client's
+            # own retry+backoff on top of these settings can otherwise
+            # block a chat response for 45-90s+ waiting on a dead source.
+            # The hard timeout below is the real safety net.
+            client = arxiv_lib.Client(page_size=n, delay_seconds=1.0, num_retries=1)
             search = arxiv_lib.Search(
                 query=query, max_results=n,
                 sort_by=arxiv_lib.SortCriterion.SubmittedDate,
@@ -255,7 +260,10 @@ async def _arxiv_live_retrieve(query: str, n: int = 5) -> list[dict]:
             )
             return list(client.results(search))
 
-        results = await asyncio.to_thread(_sync_search)
+        # Hard timeout: if ArXiv is rate-limiting/down, fail fast and fall
+        # back to local-only results rather than stalling the whole chat
+        # response. A live-paper feature isn't worth a 90s user-facing wait.
+        results = await asyncio.wait_for(asyncio.to_thread(_sync_search), timeout=10.0)
         papers  = []
         for r in results:
             arxiv_id = r.entry_id.split("/")[-1].split("v")[0]
@@ -496,10 +504,10 @@ async def _generate(
     if model_pref == "groq":
         return await llm_call(system=system, user=user_prompt, model_type=ModelType.FAST)
 
-    # auto: OpenAI for math/implement/formula (better code + LaTeX), Groq for rest
-    if intent in ("math", "implement", "formula"):
-        return await llm_call(system=system, user=user_prompt, model_type=ModelType.OPENAI)
-    return await llm_call(system=system, user=user_prompt, model_type=ModelType.FAST)
+    # auto: OpenAI GPT-4o-mini handles the majority of queries (consistent
+    # quality, reliable JSON/citation formatting). Groq is reserved for
+    # explicit model_pref="groq" requests only.
+    return await llm_call(system=system, user=user_prompt, model_type=ModelType.OPENAI)
 
 
 # ── Confidence check ──────────────────────────────────────────────────────────
@@ -592,25 +600,39 @@ async def global_chat(
     n_papers:   int = 5,
     model_pref: str = "auto",
 ) -> dict:
+    import time
+    t_start = time.time()
+
     if is_off_topic(query):
         return {"answer": "I can only answer questions about AI research papers.", "citations": [], "n_sources": 0, "mode": "blocked"}
 
     intent = detect_global_intent(query)
     logger.info(f"[GlobalChat] intent={intent} query='{query[:50]}'")
 
+    t0 = time.time()
     dense_results = _dense_retrieve(query, n=n_papers + 3)
     bm25_results  = _bm25_retrieve(query, n=n_papers)
+    logger.info(f"[GlobalChat/Timing] dense+bm25 retrieval: {time.time()-t0:.1f}s")
 
     arxiv_results = []
     local_confidence = len([p for p in dense_results if p.get("distance", 1.0) < 0.5])
     if intent == "latest" or local_confidence < 2:
+        t0 = time.time()
         arxiv_results = await _arxiv_live_retrieve(query, n=5)
+        logger.info(f"[GlobalChat/Timing] live ArXiv fetch: {time.time()-t0:.1f}s "
+                    f"(triggered: local_confidence={local_confidence} < 2 or intent=latest)")
 
+    t0 = time.time()
     all_papers = _aggregate_and_dedup(dense_results, bm25_results, arxiv_results)
     reranked   = _rerank_papers(all_papers, intent=intent, n=n_papers + 1)
     context    = _build_global_context(reranked, intent)
     system     = GLOBAL_SYSTEM.format(intent=intent.upper())
+    logger.info(f"[GlobalChat/Timing] aggregate+rerank+context: {time.time()-t0:.1f}s")
+
+    t0 = time.time()
     answer     = await _generate(query, context, system, history or [], model_pref, intent)
+    logger.info(f"[GlobalChat/Timing] LLM generation: {time.time()-t0:.1f}s")
+    logger.info(f"[GlobalChat/Timing] TOTAL: {time.time()-t_start:.1f}s")
 
     mode = "hybrid"
     if arxiv_results and not dense_results: mode = "arxiv_live"

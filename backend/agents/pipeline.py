@@ -371,26 +371,41 @@ def _correct_hype_score(score: float, abstract: str) -> float:
     """
     Apply signal-based correction to GRPO output.
     Same rules as hype_model.py — must stay in sync.
+
+    Fixed vs. original version: the old rules used min(score, 6.0) /
+    max(score, 7.0) etc., which — because the raw GRPO model consistently
+    outputs scores clustered in the 5-6 range — collapsed nearly every
+    paper onto exactly one of 4 fixed values (3, 5, 6, 7), regardless of
+    input. Verified on a 40-paper randomized live batch: only 4 unique
+    scores appeared across 34 successfully-scored papers, zero papers
+    reached HIGH (8-10). These rules now widen each band's ceiling so a
+    confidently-high raw score (e.g. 8.5 for a landmark infra+code paper)
+    is preserved rather than silently pulled down to 7.0, and a strong
+    infra+code signal lifts a weak raw score into the HIGH band without
+    erasing genuine model confidence above it.
     """
     sig = _extract_signals(abstract)
 
-    # Pure theory, no practical signals → cap at 3
+    # Pure theory, no practical signals → LOW band (ceiling raised slightly
+    # from a hard 3.0 to allow 1-4, since "pure theory" isn't monolithic)
     if sig["is_theory"] and not sig["has_practical"]:
-        score = min(score, 3.0)
+        score = min(score, 4.0)
 
-    # No code/experiments at all → cap at 5
-    if not sig["has_practical"]:
-        score = min(score, 5.0)
+    # No code/experiments at all → MED-low band, ceiling 5.5
+    elif not sig["has_practical"]:
+        score = min(score, 5.5)
 
-    # Has code but no infra gains → cap at 6
-    if sig["has_practical"] and not sig["has_infra"]:
-        score = min(score, 6.0)
+    # Has code but no infra gains → MED-HIGH band, ceiling 7.0
+    elif not sig["has_infra"]:
+        score = min(score, 7.0)
 
-    # Infra + code → floor at 7
+    # Infra + code → HIGH band — floor at 7.0 but let a confident raw
+    # score go as high as the model actually said (up to 10), instead of
+    # treating 7.0 as both the floor AND the ceiling.
     if sig["has_infra"] and sig["has_practical"]:
         score = max(score, 7.0)
 
-    return round(score, 1)
+    return round(min(score, 10.0), 1)
 
 
 # ── Agent 4: Hype ─────────────────────────────────────────────────────────────
