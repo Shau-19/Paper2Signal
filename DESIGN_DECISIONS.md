@@ -283,7 +283,7 @@ The guiding constraint: one person, one machine, a few hundred to a few thousand
 | Scoring consistency ±0.5 | Score delta when the same paper is scored twice | `metrics.py`, `eval_suite.py` tier 2 | Small sample |
 | Hype vs GitHub stars ρ ≈ 0.06 (n = 12) | Whether predicted hype tracks real outcomes | `eval_suite.py` tier 1 | Too few papers with repos to conclude anything |
 | 30 unit tests | BM25 and its Unicode tokenizer, RRF, evidence selection, code check, ArXiv query building, heading and bibliography rules, planner fallbacks | `backend/tests` | No models or keys needed |
-| Dense vs hybrid P@5, MRR@5, nDCG@5 | Catalogue retrieval on 20 questions, judged by a person | `retrieval_eval.py` | Results pending labelling; see below |
+| Dense → hybrid: P@5 0.41 → 0.53, MRR@5 0.86 → 0.97, nDCG@5 0.72 → 0.90 | Catalogue retrieval on 20 questions, pooled and blind-labelled | `retrieval_eval.py` | n = 20; labels LLM-proposed, human-reviewed; see below |
 
 ### Hand-labelled retrieval eval (dense vs hybrid)
 The keyword-judged Precision@5 above is a smoke test, not a measurement. [backend/retrieval_eval.py](backend/retrieval_eval.py) replaces it with a standard pooled relevance judgement, as used in TREC evaluations:
@@ -293,12 +293,39 @@ The keyword-judged Precision@5 above is a smoke test, not a measurement. [backen
    - 6 exact names and acronyms such as QLoRA, GPTQ and Mamba (dense search blurs these);
    - 6 chat-style questions with constraint words such as "recent" and "best" (they dilute the query).
 2. **Pooling:** both systems' top 5 per question are merged into one sheet (146 papers), shuffled, with no system names, so labelling is blind.
-3. **A person labels** each paper 1 (belongs in the top 5 for this question) or 0.
+3. **Labelling:** each paper is 1 if its *main contribution* is what the question asks for, otherwise 0 (strict: AWQ is 0 for "KV-cache memory" because it quantizes weights). Labels were proposed by an LLM from title and abstract, blind to which system returned the paper. The 38 borderline calls were reviewed by a person. 61 of 146 pooled papers are relevant.
 4. **Scoring:** P@5, MRR@5 and nDCG@5 per system, per question group, plus per-question wins and losses.
 
-Caveats:
+**Results** (dense → hybrid):
+
+| Questions | P@5 | MRR@5 | nDCG@5 |
+|---|---|---|---|
+| Topic paraphrases (8) | 0.40 → 0.55 | 0.90 → 0.94 | 0.66 → 0.83 |
+| Exact names (6) | 0.27 → 0.30 | 0.83 → **1.00** | 0.82 → 0.99 |
+| Chat-style questions (6) | 0.57 → 0.73 | 0.83 → **1.00** | 0.71 → 0.91 |
+| **All (20)** | **0.41 → 0.53** | **0.86 → 0.97** | **0.72 → 0.90** |
+
+- **Paired differences** (bootstrap, 10,000 resamples):
+  - P@5 +0.12, 95% CI [0.03, 0.23];
+  - nDCG@5 +0.18, CI [0.06, 0.33];
+  - MRR@5 +0.12, CI [0.00, 0.27].
+- **Per question:** hybrid better on 8, worse on 2, tied on 10. A sign test on 8 vs 2 gives p = 0.11. The improvement is consistent and its CIs exclude zero for P@5 and nDCG, but 20 questions are not enough for a sign test to call it significant.
+- **Why P@5 looks low:** most questions have only 1–5 relevant papers in a 354-paper catalogue. With one relevant paper (QLoRA, ReAct, KTO, Mamba), the best possible P@5 is 0.2. Given the pool, the ceiling averages **0.60**, so hybrid reaches 88% of what is achievable and dense 68%. nDCG@5 corrects for this, which is why it is the headline number.
+
+**Where each system wins, and why:**
+- **Exact names → MRR 1.00.** Hybrid ranked the named paper first every time. Dense search did not return *Mamba* in its top 5 for "Mamba selective state spaces": the embedding matched "selective" and "state" in unrelated papers. BM25 matches the rare token "mamba" exactly.
+- **Constraint words → largest gain.** "Which recent papers reduce LLM inference cost?" went from P@5 0.0 to 0.8. Dense search embedded "recent papers" and returned general LLM papers. Hybrid strips constraint words first (`topic_query`, §6) and retrieves on "LLM inference cost".
+- **The two losses are lexical false friends**, the known failure mode of keyword matching:
+  - "making attention faster on GPUs" pulled in LLM.int8() and Mistral 7B, which share "attention"/"GPU" vocabulary but are about quantization and a model release;
+  - "new research on time-series forecasting" pulled in a time-series *classification* paper.
+  
+  In both, the cross-encoder did not push the false friend below a true match. A fix would be a reranker trained on scientific text, or a larger rerank pool. Both are measurable with this same sheet.
+
+**Caveats:**
 - Recall is relative to the pool. A relevant paper that neither system returned is invisible.
-- n = 20 is small, so per-group differences are indicative, not significant.
+- For "recent" and "latest" questions, labels judge the topic, not the date. `search_local` does not sort by date; the chat applies recency elsewhere.
+- Labels are LLM-proposed and human-reviewed, not independently double-annotated, so there is no inter-annotator agreement figure.
+- One small catalogue (354 papers, mostly ML).
 
 The two systems agreed on only 54 of 100 top-5 slots, so they really are different. That overlap is also the raw input for estimating how much both miss (see §13).
 

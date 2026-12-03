@@ -318,6 +318,7 @@ CHECK     ```python blocks must pass ast.parse (1 repair call otherwise) · trun
 
 | Measurement | Result |
 |---|---|
+| Catalogue retrieval, dense vs hybrid (20 questions, pooled, blind-labelled; `retrieval_eval.py`) | P@5 **0.41 → 0.53** · MRR@5 **0.86 → 0.97** · nDCG@5 **0.72 → 0.90**; exact-name questions MRR 1.00 |
 | BM25 over the whole paper vs only over dense's top 30 (8 questions, same reranker) | mean top-8 cross-encoder relevance **0.42 → 0.50**, no question worse; 27 of 64 top passages found only by BM25 |
 | Bibliography filtering (99-page survey) | 771 reference-list chunks removed, all on the bibliography pages; they had ranked #1 for dataset questions |
 | PDF re-index time (99 pages) | **435 s → 119 s** (table detection time-boxed) |
@@ -327,7 +328,7 @@ CHECK     ```python blocks must pass ast.parse (1 repair call otherwise) · trun
 | Typical time to first token (warm) | 2.1–3.3 s; ~4.4 s for code answers |
 | Generated code | every ```python block syntax-checked; the sample smoke test ran |
 
-These are small, honest samples on a laptop CPU, scored by the same cross-encoder that ranks results — see the caveats in [RAG_DESIGN.md](RAG_DESIGN.md). An earlier "Precision@5 = 0.80" figure came from 5 queries judged by keyword overlap on `/search` only; it is not a measure of this pipeline.
+These are small, honest samples on a laptop CPU, scored by the same cross-encoder that ranks results — see the caveats in [RAG_DESIGN.md](RAG_DESIGN.md). An earlier "Precision@5 = 0.80" figure came from 5 queries judged by keyword overlap on `/search` only; it is not a measure of this pipeline. The dense vs hybrid comparison above replaces it: method, confidence intervals and the two questions hybrid lost are in [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md#hand-labelled-retrieval-eval-dense-vs-hybrid).
 
 ---
 

@@ -145,12 +145,12 @@ def score():
         vals = [per[q][sys_][i] for q in per if kind is None or runs[q]["kind"] == kind]
         return sum(vals) / len(vals) if vals else 0.0
 
-    print(f"{'':10}{'P@5':>16}{'MRR@5':>16}{'nDCG@5':>16}     (dense → hybrid)")
+    print(f"{'':14}{'P@5':>14}{'MRR@5':>16}{'nDCG@5':>16}     (dense → hybrid)")
     for kind in ("topic", "exact", "question", None):
         name = kind or "ALL"
         n = sum(1 for q in runs if kind is None or runs[q]["kind"] == kind)
         cells = "".join(f"{mean('dense', i, kind):>8.2f} → {mean('hybrid', i, kind):.2f}" for i in range(3))
-        print(f"{name + f' ({n})':10}{cells}")
+        print(f"{name + f' ({n})':14}{cells}")
 
     wins = sum(1 for q in per if per[q]["hybrid"][0] > per[q]["dense"][0])
     losses = [q for q in per if per[q]["hybrid"][0] < per[q]["dense"][0]]
