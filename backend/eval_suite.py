@@ -19,17 +19,19 @@ evaluating LLM scorers and RAG pipelines:
       - Score distribution shape (mid-range collapse check)
       - Scoring consistency (same paper scored twice, delta)
       - Calibration bucket breakdown (LOW/MED/HIGH)
-      - Cross-judge agreement (a second, independent LLM re-scores the
-        same abstracts with a simpler rubric, as a sanity check — NOT
-        the training signal, a genuinely different judge)
 
-  TIER 3 — RAG evaluation (component-separated, not blended)
-    Context Precision and Context Recall reported SEPARATELY (not one
-    blended "Precision@5" score, which the field explicitly warns
-    against — a retriever can score well on one while failing the
-    other). Plus faithfulness (LLM-judged against retrieved context,
-    not just keyword overlap) and Mean Reciprocal Rank for queries with
-    a known correct source paper.
+  TIER 3 — RAG smoke checks (retrieval and generation reported separately)
+    3a. Context Precision@5 on GET /search (dense catalogue search only),
+        5 queries, a result counts as relevant if its title or summary
+        contains a topic keyword. A smoke test, not a relevance judgement;
+        recall is not computed (it needs labelled correct sources).
+    3b. Faithfulness PROXY: does the chat answer mention its cited papers'
+        titles. Keyword overlap, not an LLM-judge or entailment score.
+    For a human-judged comparison of dense vs hybrid retrieval (P@5, MRR,
+    nDCG on 20 pooled, blind-labelled questions) see retrieval_eval.py.
+
+  Not implemented (planned): a second, independent LLM re-scoring the
+  same abstracts (cross-judge agreement), and LLM-judged faithfulness.
 
 Run: python eval_suite.py
 Requires: backend server on :8000, Sentinel on :8001, scipy, numpy.

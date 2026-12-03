@@ -15,7 +15,7 @@ exercises different retrieval behavior:
   - implement      → largest window (20 chunks), multi-query decomposition
   - results        → exact-number retrieval
   - compare        → cross-section synthesis
-  - explain/discuss → may trigger the LLM-judge grounding check
+  - explain/discuss → synthesis across sections (keyword grounding note)
 
 For each query, reports:
   - mode: "deep" (used real PDF chunks) vs "abstract" (fell back — bad)

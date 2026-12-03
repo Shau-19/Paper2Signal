@@ -141,7 +141,27 @@ def chroma_embedding_function():
 
 # ── Okapi BM25 ────────────────────────────────────────────────────────────────
 
-_TOKEN_RE = re.compile(r"\b[a-zA-Z0-9_\-]{2,}\b")
+def _combining_marks() -> str:
+    """Regex class ranges for every combining mark (Unicode category M) in the
+    Basic Multilingual Plane, which covers Devanagari, Bengali, Tamil, Arabic and
+    every other script in common use. Built once at import (~15 ms)."""
+    import unicodedata
+    ranges, start = [], None
+    for cp in range(0x10001):
+        is_mark = cp <= 0xFFFF and unicodedata.category(chr(cp))[0] == "M"
+        if is_mark and start is None:
+            start = cp
+        elif not is_mark and start is not None:
+            ranges.append(f"{chr(start)}-{chr(cp - 1)}")
+            start = None
+    return "".join(ranges)
+
+
+# A token is a run of letters, digits, combining marks, "_" or "-" (2+ chars).
+# The old pattern [a-zA-Z0-9_-] gave zero tokens for Hindi or Urdu text and cut
+# "Schrödinger" in two. Plain \w is not enough either: Indic vowel signs and
+# viramas are combining marks, not letters, so \w split "मॉडल" into fragments.
+_TOKEN_RE = re.compile(r"[\w\-" + _combining_marks() + r"]{2,}")
 _STOPWORDS = frozenset("""
 a an the and or but if of to in on at by for with from as is are was were be been
 being this that these those it its we our you your they their he she his her them

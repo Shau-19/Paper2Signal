@@ -96,7 +96,9 @@ class Paper(Base):
     hype_score: Mapped[Optional[float]] = mapped_column(Float)
     hype_reason: Mapped[Optional[str]] = mapped_column(Text)
 
-    # Phase 4 — PageIndex deep chat
+    # Deep-chat PDF index metadata (in-house indexer, ml/pdf_indexer.py). The
+    # names come from the first version, which used the PageIndex API; kept to
+    # avoid a schema migration. page_index_tree is always an empty list now.
     page_index_doc_id: Mapped[Optional[str]] = mapped_column(String(200))
     page_index_tree: Mapped[Optional[dict]] = mapped_column(JSON)
     page_index_built: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -110,7 +112,7 @@ class ChatSession(Base):
     """
     Persists both paper-specific (deep) and global RAG chat sessions.
     session_type: "deep" | "global"
-    Deep sessions use PageIndex, global sessions use ChromaDB RAG.
+    Deep sessions search one paper's indexed PDF chunks; global sessions search the catalogue.
     """
     __tablename__ = "chat_sessions"
 

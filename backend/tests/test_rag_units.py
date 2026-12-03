@@ -32,6 +32,18 @@ def test_bm25_ignores_stopwords_and_unknown_terms():
     assert "the" not in tokenize("The model of the year")
 
 
+def test_tokenize_keeps_non_latin_words_whole():
+    # Indic vowel signs and viramas are combining marks: a word must not be cut at them
+    assert tokenize("मॉडल क्वांटाइज़ेशन") == ["मॉडल", "क्वांटाइज़ेशन"]
+    assert tokenize("اردو زبان") == ["اردو", "زبان"]
+    assert tokenize("Schrödinger state-of-the-art QLoRA 4-bit") == ["schrödinger", "state-of-the-art", "qlora", "4-bit"]
+
+
+def test_bm25_finds_hindi_term():
+    docs = ["low-rank adaptation for language models", "भाषा मॉडल का क्वांटाइज़ेशन"]
+    assert BM25(docs).top_k("क्वांटाइज़ेशन", 2)[0][0] == 1
+
+
 def test_rrf_rewards_agreement_between_rankers():
     s = rrf([["a", "b", "c"], ["b", "a", "d"]])
     assert s["a"] > s["c"] and s["b"] > s["d"]  # in both lists beats in one

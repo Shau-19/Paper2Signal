@@ -141,7 +141,7 @@ Typical warm timings from the end-to-end runs: plan 0.8–1.7 s; first token 2.1
 
 No question got worse. Caveat: the cross-encoder is both the final ranker and the yardstick here, so this measures whether the wider pool *contains* better passages under the same reranker, not human-judged relevance. A labelled relevance set is the honest next step.
 
-**Unit tests:** `cd backend && python -m pytest tests -q` → 28 passed (BM25, RRF, evidence coverage and dedupe, code check, grounding proxy, ArXiv query building, heading and bibliography rules, planner fallbacks and title stripping). No models or API keys needed.
+**Unit tests:** `cd backend && python -m pytest tests -q` → 30 passed (BM25 and its Unicode tokenizer, RRF, evidence coverage and dedupe, code check, grounding proxy, ArXiv query building, heading and bibliography rules, planner fallbacks and title stripping). No models or API keys needed.
 
 ## Known limitations
 

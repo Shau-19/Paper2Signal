@@ -486,7 +486,7 @@ Paper2Signal/
 │   ├── scheduler.py                # APScheduler background pipeline
 │   ├── bulk.py                     # Parallel batch analyzer
 │   ├── metrics.py                  # Evaluation suite (5 metrics, reproducible)
-│   ├── tests/test_rag_units.py     # 28 unit tests, no models or keys needed
+│   ├── tests/test_rag_units.py     # 30 unit tests, no models or keys needed
 │   └── req.txt                     # Python dependencies
 ├── diagrams/                       # Architecture diagram sources + exports
 └── frontend/src/
@@ -508,6 +508,8 @@ Paper2Signal/
 ---
 
 ## Key Design Decisions
+
+The full reasoning behind every major choice (agents, the move from PageIndex to the in-house PDF indexer, retrieval, planning, multi-hop, evaluation) is in **[DESIGN_DECISIONS.md](DESIGN_DECISIONS.md)**. The highlights:
 
 **Why GRPO instead of SFT for the hype model?**
 Supervised fine-tuning on hype scores produces mid-range collapse (everything scores 5–6) because the model learns to minimize MSE loss by hedging. GRPO uses relative reward signals between candidate outputs, forcing the model to discriminate between HIGH and LOW. The grounding reward prevents the model from ignoring the abstract entirely and outputting template phrases.

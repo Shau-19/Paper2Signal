@@ -89,11 +89,6 @@ class Settings(BaseSettings):
     # Hype detector — GRPO fine-tuned model
     HF_HYPE_MODEL: str = "shau1905/papersignal-hype-detector"
 
-    # ── PageIndex — deep paper chat ───────────────────────────────────
-    # Get key at: pageindex.ai
-    # Used for: full PDF indexing + reasoning-based chat
-    PAGEINDEX_API_KEY: str = ""
-
     # ── API ───────────────────────────────────────────────────────────
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
@@ -102,6 +97,8 @@ class Settings(BaseSettings):
     class Config:
         env_file = str(ROOT / ".env")
         env_file_encoding = "utf-8"
+        # A key left over in an old .env (e.g. PAGEINDEX_API_KEY) must not stop the server
+        extra = "ignore"
         case_sensitive = True
 
 
