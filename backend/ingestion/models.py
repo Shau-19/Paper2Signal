@@ -16,7 +16,7 @@ from sqlalchemy import event, text
 
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=(settings.ENV == "development"),
+    echo=settings.SQL_ECHO,   # opt-in: logging every SQL statement drowns the useful logs
     future=True,
     connect_args={"timeout": 30, "check_same_thread": False},
 )

@@ -1,95 +1,61 @@
 """
-Paper2Signal — PDF Indexer v3
-Optimized for Microsoft IR internship demo quality.
+Paper2Signal — PDF Indexer (per-paper index for deep chat)
 
-Key improvements:
-  1. Fixed duplicate chunk store (delete by ID list, not where filter)
-  2. Overlapping chunks (50-word overlap) for continuity
-  3. Context leakage fix — clean text stored separately from labeled text
-     (LLM gets clean text, embedding gets labeled text for better retrieval)
-  4. Figure caption extraction — captions near figures stored as chunks
-     (honest image context without vision API cost)
-  5. Cross-encoder reranking (ms-marco-MiniLM-L-6-v2, ~85MB, CPU)
-  6. Query expansion for factual queries
-  7. Named entity BM25 boost (laDeCo, LoRA etc.)
-  8. Numbered list boost in RRF (catches problem/limitation answers)
-  9. LLM-as-judge (optional, Groq, logs poor retrievals)
-  10. PDF build failure resilience — explicit meta tensor fix
-  11. FIX: duplicate pre-delete now uses limit=10000 so where filter works
-  12. Chain retrieval for implement/math intents — pulls prev/next chunks
-      in same section for execution continuity
-  13. Section boost for implement/math/results — boosts relevant sections
-      before RRF so the right content ranks first
+Index build (once per paper, when the user clicks "Index PDF"):
+  • PyMuPDF text blocks → paragraph chunks, tables, figure captions
+  • noise filter, section-header detection, references dropped
+  • 50-word overlap prefix kept in a separate field (raw_text_ctx)
+  • labelled text "[Section | Page N | MATH]" is what gets EMBEDDED (structure
+    helps retrieval); clean text is what the LLM SEES (no label leakage)
+  • one "section overview" chunk per section (first ~500 words of it)
 
+Retrieval (retrieve_chunks_multi, per question):
+  • dense search (ChromaDB HNSW, MiniLM) + Okapi BM25 over EVERY chunk of the
+    paper — BM25 can add chunks dense search missed, not just reorder them
+  • Reciprocal Rank Fusion with small, explainable nudges (named entity,
+    numbered list, figure caption, intent-relevant section)
+  • one batched cross-encoder pass to rerank every sub-query's candidates
+  • chain_neighbours(): previous/next paragraph in READING order for
+    implement / math answers, so derivations aren't cut mid-way
 """
 
 import re
-import math
 import asyncio
 import logging
 import os
+import time
 import urllib.request
 import urllib.error
 from collections import defaultdict
+from typing import Optional
 
 import chromadb
-from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
 from config.settings import settings
+from ml.search_models import BM25, chroma_client, chroma_embedding_function, embed, rerank_scores, rrf
 
 logger = logging.getLogger(__name__)
 
 PDF_COLLECTION = "p2s_pdf_v3"  # bump version = clean slate
 
-_embed_fn      = None
-_collection    = None
-_cross_encoder = None
+MAX_RERANK_PAIRS = 16   # cross-encoder pairs per retrieval call (all queries together)
+TABLE_TIME_BUDGET_S = 30.0   # structured table extraction is best-effort within this budget
+_TABLE_MENTION_RE = re.compile(r"\bTable\s+\d+", re.IGNORECASE)
+
+_collection = None
 
 
-# ── Singletons ────────────────────────────────────────────────────────────────
-
-def get_embed_fn():
-    global _embed_fn
-    if _embed_fn is None:
-        os.environ["TOKENIZERS_PARALLELISM"] = "false"
-        _embed_fn = SentenceTransformerEmbeddingFunction(
-            model_name=settings.EMBEDDING_MODEL,
-            device="cpu",
-        )
-    return _embed_fn
-
+# ── Collection ────────────────────────────────────────────────────────────────
 
 def get_pdf_collection():
     global _collection
     if _collection is None:
-        client      = chromadb.PersistentClient(path=settings.CHROMA_PATH)
+        client      = chroma_client()
         _collection = client.get_or_create_collection(
             name=PDF_COLLECTION,
-            embedding_function=get_embed_fn(),
+            embedding_function=chroma_embedding_function(),
         )
         logger.info(f"[PDFIndex] Collection ready ({_collection.count()} chunks)")
     return _collection
-
-
-def get_cross_encoder():
-    """
-    Lazy-load cross-encoder for reranking.
-    Falls back gracefully — retrieval still works without it.
-    """
-    global _cross_encoder
-    if _cross_encoder is None:
-        try:
-            from sentence_transformers import CrossEncoder
-            _cross_encoder = CrossEncoder(
-                "cross-encoder/ms-marco-MiniLM-L-6-v2",
-                max_length=512,
-                device="cpu",
-            )
-            logger.info("[PDFIndex] Cross-encoder loaded")
-        except Exception as e:
-            logger.warning(f"[PDFIndex] Cross-encoder unavailable: {e}")
-            _cross_encoder = "unavailable"
-    return None if _cross_encoder == "unavailable" else _cross_encoder
-
 
 # ── PDF Fetch ─────────────────────────────────────────────────────────────────
 
@@ -113,14 +79,29 @@ def _fetch_pdf(arxiv_id: str) -> bytes:
 
 # ── Section / Math / Figure Detection ────────────────────────────────────────
 
-_SECTION_RE = re.compile(
-    r'^(\d+\.?\d*\.?\s+)?'
-    r'(Abstract|Introduction|Related Work|Background|Preliminaries|'
-    r'Notation|Methodology|Method|Approach|Model|Architecture|Framework|'
-    r'Experiments?|Results?|Evaluation|Analysis|Ablation Study|'
-    r'Discussion|Conclusion|Limitations?|Future Work|'
-    r'References?|Appendix[A-Z\s]?|[A-Z][A-Za-z\s&:,\-]{3,60})$'
+# Section headings. A heading is a SHORT standalone block (PyMuPDF gives each
+# heading its own block) that is either a known section name, optionally
+# numbered, or a numbered title ("3.2 Cross-modal Fusion", "A Proofs").
+# The old rule accepted any capitalised short line, so figure text like
+# "Video Clip" became a section, and the whole block was then dropped.
+_KNOWN_SECTION_RE = re.compile(
+    r'^(?:\d{1,2}\.?\s+)?'
+    r'(Abstract|Introduction|Related Work|Background|Preliminaries|Notation|'
+    r'Methodology|Methods?|Approach|Model|Architecture|Framework|'
+    r'Experiments?|Experimental Setup|Results?|Evaluation|Analysis|Ablation Stud(?:y|ies)|'
+    r'Discussion|Conclusions?|Limitations?|Future Work|Broader Impact|'
+    r'Acknowledge?ments?|References|Bibliography|Appendix(?:\s+[A-Z])?)\.?$',
+    re.IGNORECASE,
 )
+_NUMBERED_SECTION_RE = re.compile(
+    r'^(?:\d{1,2}(?:\.\d{1,2}){0,2}\.?|[A-H](?:\.\d{1,2}){0,2}\.?)\s+'
+    r'[A-Z][A-Za-z0-9\s\-&:,/()\'’]{2,80}$'
+)
+_REFERENCES_RE = re.compile(r'^(?:\d{1,2}\.?\s+)?(references|bibliography)\b', re.IGNORECASE)
+
+# Bibliography entries: "[655] Pinci Yang, Xin Wang, ... 2023." Indexed as
+# content they rank highly for any query sharing a paper title's words.
+_REF_ENTRY_RE = re.compile(r'^\s*\[\d{1,4}\]\s+[A-Z]')
 
 _MATH_RE = re.compile(
     r'(\$.*?\$|\\[a-zA-Z]+\{|\\frac|\\sum|\\int|'
@@ -137,9 +118,62 @@ _NOISE_RE   = re.compile(
 )
 
 
-def _is_section_header(line: str) -> bool:
-    line = line.strip()
-    return (3 <= len(line) <= 90) and bool(_SECTION_RE.match(line))
+_TOC_ENTRY_RE = re.compile(r'\s\d{1,3}$')       # "10 Conclusion 56": title + page number
+_UNNUMBERED_OK_RE = re.compile(
+    r'^(Abstract|References|Bibliography|Acknowledge?ments?|Appendix(?:\s+[A-Z])?)\.?$',
+    re.IGNORECASE,
+)
+
+
+_LETTER_HEADING_RE = re.compile(r'^[A-H](?:\.\d{1,2}){0,2}\.?\s')   # "A Proofs", "B.2 Setup"
+
+
+def _top_number(heading: str) -> int | None:
+    m = re.match(r'^(\d{1,2})\b', heading)
+    return int(m.group(1)) if m else None
+
+
+def _section_heading(block: str, numbered_doc: bool = False,
+                     after_refs: bool = False, min_top: int = 0) -> str | None:
+    """Return the heading text if this block is a section heading, else None.
+    Handles headings split over two lines ("9" / "Open Challenges ...").
+
+    numbered_doc: the paper has already shown a numbered heading. Such papers
+    number every body section, so an unnumbered "Methodology" or "Results" is a
+    table column header or figure label; only front/back matter
+    (Abstract, References, Appendix ...) is legitimately unnumbered there.
+    after_refs: lettered appendix headings ("A Proofs") follow the bibliography;
+    before it, "A ELLSA" is figure text.
+    min_top: the current top-level section number. Sections only advance, so
+    "4. Physical causal" inside section 9 is a numbered list item."""
+    lines = [l.strip() for l in block.strip().split("\n") if l.strip()]
+    if not lines or len(lines) > 2:
+        return None
+    text = " ".join(lines)
+    if len(text) > 100:
+        return None
+    if text.endswith((".", ",", ";", ":")) and not _KNOWN_SECTION_RE.match(text):
+        return None   # a sentence fragment, not a title
+    if _TOC_ENTRY_RE.search(text):
+        return None   # table-of-contents line; the real heading comes later
+    if _LETTER_HEADING_RE.match(text) and not after_refs and not _KNOWN_SECTION_RE.match(text):
+        return None
+    top = _top_number(text)
+    if top is not None and top < min_top:
+        return None
+    if numbered_doc and not text[0].isdigit() and not _NUMBERED_SECTION_RE.match(text):
+        return text if _UNNUMBERED_OK_RE.match(text) else None
+    if _KNOWN_SECTION_RE.match(text) or _NUMBERED_SECTION_RE.match(text):
+        return text
+    return None
+
+
+def _is_reference_entry(text: str) -> bool:
+    """'[n] Author, Author, ... Title. Venue, 2023.' — a bracketed number then a
+    capitalised name, plus a year or a comma-separated author list. Long author
+    lists push the year past any fixed prefix, so the whole entry is checked."""
+    return (bool(_REF_ENTRY_RE.match(text))
+            and (bool(re.search(r'\b(?:19|20)\d{2}\b', text)) or text.count(",") >= 4))
 
 
 def _is_noise(text: str) -> bool:
@@ -168,6 +202,69 @@ def _is_figure_caption(text: str) -> bool:
     return bool(_FIGURE_RE.match(text.strip()))
 
 
+# ── Tables: header + caption reassembly ───────────────────────────────────────
+# Papers draw tables with horizontal rules only (booktabs), and find_tables()
+# then separates the header from the data: PyMuPDF 1.27 returns the header as
+# its own one-row table, PyMuPDF 2.2 leaves it out (it survives only as a text
+# block). Either way the data rows lost their column names and their caption,
+# so "the strongest baseline in their AVQA table" could not be found (Table 7,
+# p.27: rows like "VideoLLaMA2-AV | 7B | 79.2" with no "MUSIC-AVQA" header).
+
+_TABLE_CAPTION_RE = re.compile(r'^Table\s*\d+', re.IGNORECASE)
+
+
+def _table_caption(bbox, blocks) -> str:
+    """The 'Table N ...' caption nearest above the table (papers put table
+    captions above), else one starting within 60pt below it."""
+    caps = [b for b in blocks if _TABLE_CAPTION_RE.match(b[4].strip())]
+    above = [b for b in caps if b[3] <= bbox[1] + 2]
+    below = [b for b in caps if 0 <= b[1] - bbox[3] <= 60]
+    pick = max(above, key=lambda b: b[3]) if above else (min(below, key=lambda b: b[1]) if below else None)
+    return " ".join(pick[4].split())[:400] if pick else ""
+
+
+def _header_block(bbox, ncols: int, blocks) -> Optional[list[str]]:
+    """A text block just above the table with exactly one line per column is
+    its header row (how PyMuPDF 2.2 leaves booktabs headers)."""
+    for b in blocks:
+        lines = [l.strip() for l in b[4].strip().split("\n") if l.strip()]
+        if (0 <= bbox[1] - b[3] <= 30 and len(lines) == ncols
+                and not _TABLE_CAPTION_RE.match(lines[0]) and b[0] < bbox[2] and b[2] > bbox[0]):
+            return lines
+    return None
+
+
+def _assemble_tables(tables, blocks) -> list[tuple[list[list], str]]:
+    """find_tables() output → [(rows with header first, caption)]."""
+    items = []
+    for t in sorted(tables, key=lambda t: t.bbox[1]):
+        rows = [r for r in (t.extract() or []) if any(c for c in r)]
+        if rows:
+            items.append([rows, list(t.bbox), False])          # rows, bbox, has_header
+    merged = []
+    i = 0
+    while i < len(items):
+        rows, bbox, _ = items[i]
+        nxt = items[i + 1] if i + 1 < len(items) else None
+        # A header-only table (1 row, or 2 for a two-level header like "S4 / J F")
+        # directly above another table, with no caption between them, is its header.
+        if (len(rows) <= 2 and nxt and 0 <= nxt[1][1] - bbox[3] <= 40
+                and not any(_TABLE_CAPTION_RE.match(b[4].strip()) and bbox[3] <= b[1] < nxt[1][1] for b in blocks)):
+            merged.append([rows + nxt[0], [bbox[0], bbox[1], nxt[1][2], nxt[1][3]], True])
+            i += 2
+            continue
+        merged.append(items[i])
+        i += 1
+    out = []
+    for rows, bbox, has_header in merged:
+        if not has_header:
+            header = _header_block(bbox, len(rows[0]), blocks)
+            if header:
+                rows = [header] + rows
+        out.append((rows, _table_caption(bbox, blocks)))
+    return out
+
+
 # ── Extraction with overlap + figure captions ─────────────────────────────────
 
 def _extract_paragraphs(pdf_bytes: bytes, paper_id: str) -> tuple[list[dict], int]:
@@ -190,19 +287,32 @@ def _extract_paragraphs(pdf_bytes: bytes, paper_id: str) -> tuple[list[dict], in
     chunks          = []
     current_section = "Abstract"
     section_order   = 0
+    numbered_doc    = False   # set once a numbered heading ("1 Introduction") is seen
+    after_refs      = False   # set once "References" is seen: appendices may follow
+    top_section     = 0       # current top-level section number (sections only advance)
     chunk_idx       = 0
     prev_words: list[str] = []  # for overlap
+    table_seconds   = 0.0
 
     for page_num in range(len(doc)):
         page = doc[page_num]
 
         # ── Tables ───────────────────────────────────────────────────────────
+        # find_tables() costs seconds per page (measured: 348 s for a 99-page
+        # survey, 97% of extraction time). Table text is already indexed via the
+        # text blocks below; this only adds row/column structure. So it runs
+        # only on pages that mention "Table N", within a fixed time budget.
+        run_tables = (table_seconds <= TABLE_TIME_BUDGET_S
+                      and bool(_TABLE_MENTION_RE.search(page.get_text("text"))))
         try:
-            for t_idx, table in enumerate(page.find_tables()):
-                rows = table.extract()
-                if not rows:
-                    continue
-                lines  = []
+            page_tables = []
+            if run_tables:
+                t_page = time.perf_counter()
+                blocks = page.get_text("blocks", sort=True)
+                page_tables = _assemble_tables(list(page.find_tables()), blocks)
+                table_seconds += time.perf_counter() - t_page
+            for t_idx, (rows, caption) in enumerate(page_tables):
+                lines  = [caption] if caption else []
                 header = [str(c).strip() if c else "" for c in rows[0]]
                 lines.append(" | ".join(header))
                 lines.append("-" * max(30, len(" | ".join(header))))
@@ -233,22 +343,26 @@ def _extract_paragraphs(pdf_bytes: bytes, paper_id: str) -> tuple[list[dict], in
         # ── Text blocks ───────────────────────────────────────────────────────
         for block in page.get_text("blocks", sort=True):
             raw = block[4].strip()
-
-            # Noise filter
-            if not raw or _is_noise(raw):
+            if not raw:
                 continue
 
-            first_line = raw.split('\n')[0].strip()
-
-            # Section header detection
-            if _is_section_header(first_line):
-                current_section = first_line
+            # Section heading — checked BEFORE the noise filter, which would
+            # otherwise discard short headings like "1 Introduction" (<20 chars)
+            heading = _section_heading(raw, numbered_doc, after_refs, top_section)
+            if heading:
+                numbered_doc    = numbered_doc or heading[0].isdigit()
+                top_section     = _top_number(heading) or top_section
+                after_refs      = after_refs or bool(_REFERENCES_RE.match(heading))
+                current_section = heading
                 section_order  += 1
                 prev_words      = []  # reset overlap at section boundary
                 continue
 
-            # Skip references section
-            if current_section.lower().startswith("refer"):
+            if _is_noise(raw):
+                continue
+
+            # Skip the bibliography (whole section, and stray entries elsewhere)
+            if _REFERENCES_RE.match(current_section) or _is_reference_entry(raw):
                 continue
 
             has_math    = _has_math(raw)
@@ -351,6 +465,7 @@ def _store(all_chunks: list[dict], paper_id: str):
     retrieval pollution from doubled embeddings.
     """
     collection = get_pdf_collection()
+    _paper_bm25_cache.pop(paper_id, None)   # re-index -> rebuild full-paper BM25 next query
 
     try:
         existing = collection.get(
@@ -380,82 +495,80 @@ def _store(all_chunks: list[dict], paper_id: str):
                 "has_math":      c["has_math"],
                 "has_list":      c.get("has_list", False),
                 "is_caption":    c.get("is_caption", False),
-                # Store clean raw_text for LLM — no label prefix noise
-                "raw_text":      c.get("clean_text", c["raw_text"])[:1000],
+                # Store clean raw_text for LLM — no label prefix noise.
+                # Tables get a larger cap: cutting one drops its bottom rows,
+                # which is where the strongest results usually are.
+                "raw_text":      c.get("clean_text", c["raw_text"])[:3000 if c["type"] == "table" else 1000],
                 # Store overlap version separately for continuity
-                "raw_text_ctx":  c["raw_text"][:1200],
+                "raw_text_ctx":  c["raw_text"][:3000 if c["type"] == "table" else 1200],
             } for c in batch],
         )
 
     logger.info(f"[PDFIndex] Stored {len(all_chunks)} chunks for {paper_id}")
 
 
-# ── BM25 ──────────────────────────────────────────────────────────────────────
+# ── Full-paper BM25, cached per paper ─────────────────────────────────────────
+# BM25 must search EVERY chunk of the paper, not only dense search's candidates.
+# Otherwise a chunk that dense search ranked below the cut-off (an exact name,
+# a hyperparameter in a table) can never come back, and BM25 only reorders.
 
-class _BM25:
-    def __init__(self, corpus: list[str], k1: float = 1.5, b: float = 0.75):
-        self.k1    = k1
-        self.b     = b
-        self.N     = len(corpus)
-        self.avgdl = sum(len(d.split()) for d in corpus) / max(self.N, 1)
-        self.df: dict[str, int]       = defaultdict(int)
-        self.tf: list[dict[str, int]] = []
-
-        for doc in corpus:
-            tokens = self._tok(doc)
-            freq: dict[str, int] = defaultdict(int)
-            for t in tokens:
-                freq[t] += 1
-            self.tf.append(freq)
-            for t in set(tokens):
-                self.df[t] += 1
-
-    def _tok(self, text: str) -> list[str]:
-        return re.findall(r'\b[a-zA-Z0-9_\-]{2,}\b', text.lower())
-
-    def score(self, query: str, idx: int) -> float:
-        tokens = self._tok(query)
-        tf     = self.tf[idx]
-        dl     = sum(tf.values())
-        s      = 0.0
-        for t in tokens:
-            if t not in tf:
-                continue
-            idf = math.log((self.N - self.df[t] + 0.5) / (self.df[t] + 0.5) + 1)
-            num = tf[t] * (self.k1 + 1)
-            den = tf[t] + self.k1 * (1 - self.b + self.b * dl / self.avgdl)
-            s  += idf * num / den
-        return s
-
-    def top_k(self, query: str, k: int) -> list[tuple[int, float]]:
-        scored = sorted(
-            [(i, self.score(query, i)) for i in range(self.N)],
-            key=lambda x: x[1], reverse=True
-        )
-        return [(i, s) for i, s in scored[:k] if s > 0]
+_paper_bm25_cache: dict[str, tuple] = {}
+_BLOCK_IDX = re.compile(r"_b(\d+)$")
 
 
-# ── Query Expansion ───────────────────────────────────────────────────────────
+def _reading_order_key(cid: str, meta: dict) -> tuple:
+    """Page, then the paragraph counter baked into the chunk id (…_b{idx})."""
+    m = _BLOCK_IDX.search(cid)
+    return (meta.get("page", 0), int(m.group(1)) if m else 10**9, cid)
 
-_EXPANSIONS = {
-    "problem":      "limitation challenge issue drawback weakness failure",
-    "challenge":    "limitation problem difficulty obstacle constraint",
-    "limitation":   "problem challenge weakness drawback shortcoming",
-    "contribution": "novelty proposal method result achievement",
-    "method":       "approach algorithm technique methodology procedure",
-    "result":       "performance accuracy benchmark evaluation experiment finding",
-    "how":          "mechanism process steps procedure implementation",
-    "compare":      "versus difference advantage disadvantage tradeoff",
-    "equation":     "formula derivation loss objective function",
-    "architecture": "model structure layer design component module",
-    "figure":       "diagram illustration visualization caption table",
-}
 
-def _expand_query(query: str) -> str:
-    q     = query.lower()
-    extra = [v for k, v in _EXPANSIONS.items() if k in q]
-    return f"{query} {' '.join(extra)}" if extra else query
+def _paper_bm25(collection, paper_id: str) -> tuple:
+    """
+    Returns (chunk ids in reading order, chunk_map, BM25 over all of them,
+    reading-order list of paragraph chunks only).
+    chunk_map values are (doc, meta, dist) with dist=None, meaning
+    "not scored by dense search". Built once per paper, then cached.
+    """
+    cached = _paper_bm25_cache.get(paper_id)
+    if cached is not None:
+        return cached
 
+    res = collection.get(
+        where   = {"paper_id": paper_id},
+        include = ["documents", "metadatas"],
+        limit   = 10000,   # same Chroma quirk as in _store: no limit -> nothing back
+    )
+    # Papers indexed before reference filtering existed still contain
+    # bibliography entries; leave them out of retrieval entirely.
+    rows = [(cid, doc, meta) for cid, doc, meta in
+            zip(res.get("ids") or [], res.get("documents") or [], res.get("metadatas") or [])
+            if not _is_reference_entry(meta.get("raw_text", ""))]
+    ids = [r[0] for r in rows]
+
+    chunk_map = {cid: (doc, meta, None) for cid, doc, meta in rows}
+    ordered   = sorted(ids, key=lambda c: _reading_order_key(c, chunk_map[c][1]))
+    texts     = [chunk_map[c][1].get("raw_text", chunk_map[c][0][:500]) for c in ordered]
+    # Chain retrieval walks real paragraphs only: section "overview" chunks
+    # (page 0) and tables are not neighbours of the paragraph before them.
+    paragraphs = [c for c in ordered if _BLOCK_IDX.search(c)]
+
+    entry = (ordered, chunk_map, BM25(texts), paragraphs)
+    _paper_bm25_cache[paper_id] = entry
+    logger.info(f"[PDFIndex] Built full-paper BM25 over {len(ordered)} chunks for {paper_id}")
+    return entry
+
+
+def is_paper_indexed(paper_id: str) -> bool:
+    try:
+        ordered, *_ = _paper_bm25(get_pdf_collection(), paper_id)
+        if not ordered:
+            _paper_bm25_cache.pop(paper_id, None)   # don't cache "not indexed yet"
+        return bool(ordered)
+    except Exception:
+        return False
+
+
+# ── Named entities ────────────────────────────────────────────────────────────
 
 def _detect_named_entities(query: str) -> list[str]:
     camel  = re.findall(r'\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\b', query)
@@ -509,70 +622,7 @@ def _apply_section_boost(
             boosted.append(cid)
         else:
             rest.append(cid)
-
-    promoted = boosted + rest
-    if boosted:
-        logger.info(f"[PDFIndex] Section boost ({intent}): promoted {len(boosted)} chunks from {boost_sections}")
-    return promoted
-
-
-# ── Chain retrieval — prev/next chunks in same section ────────────────────────
-
-def _get_chain_chunks(
-    selected_cids: list[str],
-    all_cid_list:  list[str],
-    chunk_map:     dict,
-    max_extra:     int = 4,
-) -> list[str]:
-    """
-    For each selected chunk, pull the immediately preceding and following
-    chunk within the same section. This provides execution/derivation
-    continuity that isolated top-k retrieval misses.
-
-    Only adds chunks not already in selected_cids.
-    Respects section boundaries — no cross-section leakage.
-    """
-    selected_set = set(selected_cids)
-    extra: list[str] = []
-
-    for cid in selected_cids:
-        if cid not in chunk_map:
-            continue
-        section = chunk_map[cid][1].get("section", "")
-
-        try:
-            idx = all_cid_list.index(cid)
-        except ValueError:
-            continue
-
-        # Previous chunk in same section
-        if idx > 0:
-            prev_cid = all_cid_list[idx - 1]
-            if (
-                prev_cid not in selected_set
-                and prev_cid in chunk_map
-                and chunk_map[prev_cid][1].get("section", "") == section
-            ):
-                extra.append(prev_cid)
-                selected_set.add(prev_cid)
-
-        # Next chunk in same section
-        if idx < len(all_cid_list) - 1:
-            next_cid = all_cid_list[idx + 1]
-            if (
-                next_cid not in selected_set
-                and next_cid in chunk_map
-                and chunk_map[next_cid][1].get("section", "") == section
-            ):
-                extra.append(next_cid)
-                selected_set.add(next_cid)
-
-        if len(extra) >= max_extra:
-            break
-
-    if extra:
-        logger.info(f"[PDFIndex] Chain retrieval: added {len(extra)} neighboring chunks")
-    return extra
+    return boosted + rest
 
 
 # ── RRF with boosts ───────────────────────────────────────────────────────────
@@ -582,22 +632,20 @@ def _rrf_with_boosts(
     bm25_ids:  list[str],
     chunk_map: dict,
     query:     str,
-    k:         int = 60,
 ) -> list[str]:
-    scores: dict[str, float] = defaultdict(float)
+    """
+    RRF of the dense and BM25 rankings, plus three explainable nudges:
+      • named-entity query (LoRA, laDeCo) → extra weight on the BM25 list,
+        because exact-term match is the reliable signal for names
+      • "what are the problems / steps / contributions" → numbered-list chunks
+      • figure / table questions → caption chunks
+    """
+    scores = rrf([sem_ids, bm25_ids])
 
-    for rank, cid in enumerate(sem_ids):
-        scores[cid] += 1.0 / (k + rank + 1)
-    for rank, cid in enumerate(bm25_ids):
-        scores[cid] += 1.0 / (k + rank + 1)
-
-    # Named entity → extra BM25 weight (laDeCo, LoRA, BERT etc.)
-    named_entities = _detect_named_entities(query)
-    if named_entities:
+    if _detect_named_entities(query):
         for rank, cid in enumerate(bm25_ids):
-            scores[cid] += 0.4 / (k + rank + 1)
+            scores[cid] += 0.4 / (60 + rank + 1)
 
-    # Numbered list boost for concrete factual questions
     list_triggers = [
         "problem", "challenge", "limitation", "step", "contribution",
         "what are", "approach", "method", "how does", "key", "main",
@@ -607,7 +655,6 @@ def _rrf_with_boosts(
             if meta.get("has_list", False):
                 scores[cid] *= 1.5
 
-    # Figure caption boost for figure/diagram questions
     if re.search(r'\b(figure|fig|diagram|table|illustration|plot|chart)\b', query, re.I):
         for cid, (_, meta, _dist) in chunk_map.items():
             if meta.get("is_caption", False):
@@ -616,85 +663,147 @@ def _rrf_with_boosts(
     return sorted(scores, key=lambda x: scores[x], reverse=True)
 
 
-# ── Cross-encoder Reranker ────────────────────────────────────────────────────
+# ── Batched multi-query retrieval ─────────────────────────────────────────────
 
-def _rerank(query: str, top_cids: list[str], chunk_map: dict, top_n: int) -> list[str]:
+def retrieve_chunks_multi(
+    paper_id: str,
+    queries:  list[str],
+    n:        int = 10,
+    intent:   str = "discuss",
+) -> list[list[dict]]:
     """
-    Cross-encoder jointly scores (query, chunk_text) pairs.
-    Much more accurate than cosine similarity — understands query-chunk relevance.
-    """
-    encoder = get_cross_encoder()
-    if encoder is None or len(top_cids) <= top_n:
-        return top_cids[:top_n]
+    Hybrid retrieval for several queries over ONE paper, in one pass:
 
-    pairs      = []
-    valid_cids = []
-    for cid in top_cids:
-        if cid not in chunk_map:
+      1. embed all queries in one batch, one ChromaDB (HNSW) query call
+      2. BM25 over every chunk of the paper (cached), per query
+      3. per-query RRF of dense + BM25 (+ section / entity / list / caption nudges)
+      4. ONE cross-encoder forward pass over all (query, candidate) pairs
+      5. per-query top-n, scored by the cross-encoder
+
+    Returns one ranked list per query; each item is
+    {"id", "text", "text_ctx", "page", "section", "section_order", "type", "score", "source"}.
+    Sync — call it from a worker thread.
+    """
+    if not queries:
+        return []
+    collection = get_pdf_collection()
+    ordered, paper_map, bm25, _ = _paper_bm25(collection, paper_id)
+    if not ordered:
+        return [[] for _ in queries]
+
+    fetch_n = min(max(n * 3, 15), 40)
+    try:
+        sem_res = collection.query(
+            query_embeddings = embed(queries),
+            n_results        = min(fetch_n, len(ordered)),
+            where            = {"paper_id": paper_id},
+            include          = ["documents", "metadatas", "distances"],
+        )
+    except Exception as e:
+        logger.warning(f"[PDFIndex] Dense query failed: {e}")
+        sem_res = {"ids": [[] for _ in queries], "documents": [[] for _ in queries],
+                   "metadatas": [[] for _ in queries], "distances": [[] for _ in queries]}
+
+    # Cross-encoder cost is linear in (query, passage) pairs (~35 ms/pair on a
+    # laptop CPU), so the rerank pool is a fixed budget split across queries
+    # rather than 2n per query.
+    rerank_k = max(6, min(n * 2, MAX_RERANK_PAIRS // len(queries)))
+
+    per_query_pools: list[tuple[str, list[str], dict, set]] = []
+    for qi, q in enumerate(queries):
+        chunk_map = {}
+        sem_ids   = []
+        for cid, doc, meta, dist in zip(sem_res["ids"][qi], sem_res["documents"][qi],
+                                        sem_res["metadatas"][qi], sem_res["distances"][qi]):
+            if dist > 1.8 or cid not in paper_map:   # unrelated (cos < ~0.1) or filtered (bibliography)
+                continue
+            chunk_map[cid] = (doc, meta, dist)
+            sem_ids.append(cid)
+        sem_ids  = _apply_section_boost(sem_ids, chunk_map, intent)
+        bm25_ids = [ordered[i] for i, _ in bm25.top_k(q, fetch_n)]
+        for cid in bm25_ids:
+            chunk_map.setdefault(cid, paper_map[cid])
+        # The cross-encoder makes the final ranking, so the pool must not let one
+        # retriever crowd out the other: each retriever's top half is guaranteed
+        # a slot, and RRF (with its boosts) fills whatever is left.
+        half   = rerank_k // 2
+        fused  = _rrf_with_boosts(sem_ids, bm25_ids, chunk_map, q)
+        merged = list(dict.fromkeys(sem_ids[:half] + bm25_ids[:half] + fused))[:rerank_k]
+        bm25_only = set(bm25_ids) - set(sem_ids)
+        per_query_pools.append((q, merged, chunk_map, bm25_only))
+        logger.info(f"[PDFIndex] q{qi}: {len(sem_ids)} dense + {len(bm25_only)} BM25-only → rerank {len(merged)}")
+
+    # One cross-encoder pass for every (query, candidate) pair
+    pairs, owners = [], []
+    for qi, (q, merged, chunk_map, _) in enumerate(per_query_pools):
+        for cid in merged:
+            pairs.append((q, chunk_map[cid][1].get("raw_text", "")[:600]))
+            owners.append((qi, cid))
+    ce = rerank_scores(pairs)
+
+    results: list[list[dict]] = [[] for _ in queries]
+    for idx, (qi, cid) in enumerate(owners):
+        _, meta, _ = per_query_pools[qi][2][cid]
+        # Without a cross-encoder, fall back to the RRF order (rank → descending score)
+        score = ce[idx] if ce is not None else 1.0 / (1 + per_query_pools[qi][1].index(cid))
+        results[qi].append({
+            "id":            cid,
+            "text":          meta.get("raw_text", ""),
+            "text_ctx":      meta.get("raw_text_ctx", meta.get("raw_text", "")),
+            "page":          meta.get("page", 0),
+            "section":       meta.get("section", ""),
+            "section_order": meta.get("section_order", 0),
+            "type":          meta.get("type", "text"),
+            "score":         float(score),
+            "source":        "bm25" if cid in per_query_pools[qi][3] else "dense",
+        })
+    for r in results:
+        r.sort(key=lambda c: c["score"], reverse=True)
+        del r[n:]
+    return results
+
+
+def chain_neighbours(paper_id: str, chunk_ids: list[str], max_extra: int = 4) -> list[dict]:
+    """
+    For implement / math answers: add the paragraph immediately before and after
+    each selected chunk, in READING order and within the same section, so a
+    derivation or algorithm isn't cut mid-way.
+    """
+    _, chunk_map, _, paragraphs = _paper_bm25(get_pdf_collection(), paper_id)
+    pos      = {cid: i for i, cid in enumerate(paragraphs)}
+    selected = set(chunk_ids)
+    extra: list[dict] = []
+    for cid in chunk_ids:
+        if cid not in pos:
             continue
-        _, meta, _ = chunk_map[cid]
-        # Use clean text for reranking (no label prefix bias)
-        raw = meta.get("raw_text", "")[:400]
-        pairs.append([query, raw])
-        valid_cids.append(cid)
-
-    if not pairs:
-        return top_cids[:top_n]
-
-    try:
-        scores   = encoder.predict(pairs)
-        ranked   = sorted(zip(valid_cids, scores), key=lambda x: x[1], reverse=True)
-        reranked = [cid for cid, _ in ranked[:top_n]]
-        logger.info(f"[PDFIndex] Cross-encoder reranked {len(pairs)} → {top_n}")
-        return reranked
-    except Exception as e:
-        logger.warning(f"[PDFIndex] Rerank failed: {e}")
-        return top_cids[:top_n]
-
-
-# ── LLM-as-Judge ─────────────────────────────────────────────────────────────
-
-async def _judge_retrieval(query: str, context: str, paper_title: str) -> dict:
-    """
-    Groq-based retrieval quality scoring.
-    Only called for explain/discuss intents — saves API calls.
-    Score < 3 = logged as warning so you can debug poor retrievals.
-    """
-    if not context or len(context) < 100:
-        return {"score": 1, "reason": "Empty context", "adequate": False}
-    try:
-        from agents.llm_router import _call_groq
-        import json as _json
-
-        system = (
-            "You are a retrieval quality judge. "
-            "Score whether the retrieved context adequately answers the query.\n"
-            "Return ONLY JSON: {\"score\": int (1-5), \"reason\": \"one sentence\", \"adequate\": bool}\n"
-            "5=direct answer present, 4=can infer, 3=partial, 2=tangential, 1=irrelevant"
-        )
-        user = (
-            f"Paper: {paper_title}\n"
-            f"Query: {query}\n\n"
-            f"Context (first 800 chars):\n{context[:800]}"
-        )
-        raw = await _call_groq(system, user)
-        if not raw:
-            return {"score": 3, "reason": "Judge unavailable", "adequate": True}
-        cleaned = re.sub(r"```(?:json)?\s*|\s*```", "", raw).strip()
-        result  = _json.loads(cleaned)
-        score   = int(result.get("score", 3))
-        if score < 3:
-            logger.warning(f"[Judge] LOW score {score}/5: {result.get('reason','')} | '{query[:50]}'")
-        return {"score": score, "reason": result.get("reason", ""), "adequate": score >= 3}
-    except Exception as e:
-        logger.debug(f"[Judge] Failed: {e}")
-        return {"score": 3, "reason": "error", "adequate": True}
+        section = chunk_map[cid][1].get("section", "")
+        for j in (pos[cid] - 1, pos[cid] + 1):
+            if 0 <= j < len(paragraphs):
+                nb = paragraphs[j]
+                meta = chunk_map[nb][1]
+                if nb not in selected and meta.get("section", "") == section:
+                    selected.add(nb)
+                    extra.append({
+                        "id": nb, "text": meta.get("raw_text", ""),
+                        "text_ctx": meta.get("raw_text_ctx", meta.get("raw_text", "")),
+                        "page": meta.get("page", 0), "section": section,
+                        "section_order": meta.get("section_order", 0),
+                        "type": meta.get("type", "text"), "score": 0.0, "source": "chain",
+                    })
+        if len(extra) >= max_extra:
+            break
+    return extra[:max_extra]
 
 
-# ── Public Interface ──────────────────────────────────────────────────────────
+def reading_order(chunks: list[dict]) -> list[dict]:
+    """Sort chunks the way they appear in the paper (page, paragraph counter)."""
+    return sorted(chunks, key=lambda c: _reading_order_key(c["id"], {"page": c.get("page", 0)}))
+
+
+# ── Index build ───────────────────────────────────────────────────────────────
 
 async def build_paper_index(arxiv_id: str) -> dict:
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     def _sync():
         pdf_bytes           = _fetch_pdf(arxiv_id)
@@ -715,126 +824,3 @@ async def build_paper_index(arxiv_id: str) -> dict:
         }
 
     return await loop.run_in_executor(None, _sync)
-
-
-async def retrieve_context(
-    paper_id:    str,
-    query:       str,
-    n:           int  = 10,
-    paper_title: str  = "",
-    run_judge:   bool = False,
-    intent:      str  = "discuss",   # NEW: passed from rag.py for section boost + chain retrieval
-) -> tuple[str, list[dict]]:
-    """
-    Full retrieval pipeline:
-      1. Query expansion
-      2. Semantic search (fetch 3× candidates)
-      3. Section boost — move intent-relevant sections to front (NEW)
-      4. BM25 over candidate pool
-      5. RRF merge with list/entity/figure boosts
-      6. Cross-encoder rerank (2n → n)
-      7. Chain retrieval — add prev/next chunks in same section (NEW)
-      8. Sort by section order (reads like the paper)
-      9. Return CLEAN context (no label prefix noise for LLM)
-      10. Optional LLM-as-judge
-    """
-    loop = asyncio.get_event_loop()
-
-    def _sync() -> tuple[str, list[dict], str]:
-        collection     = get_pdf_collection()
-        expanded_query = _expand_query(query)
-        fetch_n        = min(n * 3, 30)
-
-        try:
-            sem_res = collection.query(
-                query_texts = [expanded_query],
-                n_results   = fetch_n,
-                where       = {"paper_id": paper_id},
-                include     = ["documents", "metadatas", "distances"],
-            )
-        except Exception as e:
-            logger.warning(f"[PDFIndex] Query failed: {e}")
-            return "", [], ""
-
-        docs  = sem_res.get("documents", [[]])[0]
-        metas = sem_res.get("metadatas", [[]])[0]
-        dists = sem_res.get("distances", [[]])[0]
-
-        if not docs:
-            return "", [], ""
-
-        # Build candidate pool
-        chunk_map: dict[str, tuple] = {}
-        sem_ids:   list[str]        = []
-        for i, (doc, meta) in enumerate(zip(docs, metas)):
-            cid = f"{meta.get('section','')}_{meta.get('page',0)}_{meta.get('type','')}_{i}"
-            chunk_map[cid] = (doc, meta, dists[i] if i < len(dists) else 1.0)
-            sem_ids.append(cid)
-
-        # ── Section boost: promote intent-relevant sections before RRF ────────
-        sem_ids = _apply_section_boost(sem_ids, chunk_map, intent)
-
-        # BM25 over candidate pool (uses clean raw_text, not labeled embedding text)
-        cid_list  = list(chunk_map.keys())
-        raw_texts = [chunk_map[c][1].get("raw_text", chunk_map[c][0][:500]) for c in cid_list]
-        bm25      = _BM25(raw_texts)
-        bm25_ids  = [cid_list[i] for i, _ in bm25.top_k(query, k=fetch_n)]
-
-        # RRF with boosts
-        merged = _rrf_with_boosts(sem_ids, bm25_ids, chunk_map, query)
-
-        # Cross-encoder rerank: 2n candidates → n
-        reranked = _rerank(query, merged[:n * 2], chunk_map, top_n=n)
-
-        # ── Chain retrieval: pull neighboring chunks for implement/math ────────
-        if intent in ("implement", "math", "formula"):
-            chain_extras = _get_chain_chunks(reranked, cid_list, chunk_map, max_extra=4)
-            reranked = reranked + chain_extras
-
-        # Sort by section order for coherent reading flow
-        final = sorted(
-            [(cid, chunk_map[cid]) for cid in reranked if cid in chunk_map],
-            key=lambda x: (x[1][1].get("section_order", 0), x[1][1].get("page", 0))
-        )
-
-        # Build CLEAN context — use raw_text_ctx (with overlap) NOT labeled embedding text
-        context_parts: list[str]  = []
-        citations:     list[dict] = []
-        seen_sections: set        = set()
-        seen_pages:    set        = set()
-
-        for cid, (_, meta, dist) in final:
-            if dist > 1.8:
-                continue
-            page    = meta.get("page", 0)
-            section = meta.get("section", "")
-
-            # Use overlap-aware context for LLM (raw_text_ctx)
-            clean = meta.get("raw_text_ctx", meta.get("raw_text", ""))
-
-            # Prepend section header as readable annotation (not a label artifact)
-            if section and section not in seen_sections:
-                context_parts.append(f"── {section} ──\n{clean}")
-            else:
-                context_parts.append(clean)
-
-            if page and page not in seen_pages:
-                seen_pages.add(page)
-                citations.append({"type": "page", "value": page})
-            if section and section not in seen_sections:
-                seen_sections.add(section)
-                citations.append({"type": "section", "value": section})
-
-        context_text = "\n\n".join(context_parts)
-        logger.info(
-            f"[PDFIndex] {len(context_parts)} chunks | intent={intent} | "
-            f"expanded={expanded_query != query} | query: {query[:50]}"
-        )
-        return context_text, citations, context_text
-
-    context_text, citations, ctx_for_judge = await loop.run_in_executor(None, _sync)
-
-    if run_judge and context_text and paper_title:
-        await _judge_retrieval(query, ctx_for_judge, paper_title)
-
-    return context_text, citations

@@ -201,7 +201,8 @@ async def agent_classifier(state: PaperState) -> PaperState:
     user_prompt = f"Title: {state['title']}\n\nAbstract: {state['abstract']}"
 
     for attempt in range(2):
-        raw = await llm_call(system=CLASSIFIER_SYSTEM, user=user_prompt, model_type=ModelType.FAST)
+        raw = await llm_call(system=CLASSIFIER_SYSTEM, user=user_prompt, model_type=ModelType.FAST,
+                             temperature=0.0)  # deterministic: same paper → same labels
         result = run_guardrails(raw_output=raw, required_keys=["domain", "novelty", "contributions", "has_code"])
         if result.passed:
             state.update({
@@ -238,7 +239,8 @@ async def agent_scorer(state: PaperState) -> PaperState:
     )
 
     for attempt in range(2):
-        raw = await llm_call(system=SCORER_SYSTEM, user=user_prompt, model_type=ModelType.REASONING)
+        raw = await llm_call(system=SCORER_SYSTEM, user=user_prompt, model_type=ModelType.REASONING,
+                             temperature=0.0)  # deterministic: same paper → same score
         result = run_guardrails(
             raw_output=raw,
             required_keys=["overall_score", "reproducibility", "compute_cost", "latency", "adoption", "reasoning"],
@@ -498,7 +500,6 @@ async def analyze_paper(paper: Paper) -> dict:
 
     score = final_state.get("overall_score")
     hype  = final_state.get("hype_score")
-    final_state["is_hidden_gem"] = bool(
-        score is not None and hype is not None and score >= 7 and hype <= 4
-    )
+    from agents.verdicts import is_hidden_gem
+    final_state["is_hidden_gem"] = is_hidden_gem(score, hype)
     return dict(final_state)

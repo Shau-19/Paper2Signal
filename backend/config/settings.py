@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "Paper2Signal"
     ENV: str = Field(default="development")
     LOG_LEVEL: str = "INFO"
+    SQL_ECHO: bool = False          # True → log every SQL statement (debugging only)
 
     # ── Database ─────────────────────────────────────────────────────
     DATABASE_URL: str = Field(default="sqlite+aiosqlite:///./papersignal.db")
@@ -62,6 +63,19 @@ class Settings(BaseSettings):
 
     LLM_MAX_TOKENS: int = 1024
     RAG_TOP_K: int = 5
+
+    # ── RAG chat (global + deep paper chat) ──────────────────────────
+    # gpt-6-luna: $0.10/$0.50 per 1M tokens, 1M context, structured outputs,
+    # reasoning_effort none|low|medium|high. Planning runs at "none" (fast);
+    # answers at "low", which is enough to keep generated code consistent.
+    OPENAI_CHAT_MODEL: str = "gpt-6-luna"
+    RERANK_MODEL: str = "cross-encoder/ms-marco-MiniLM-L-4-v2"
+    RAG_PLANNER_PROVIDER: str = "groq"       # "groq" (faster) or "openai" (better at dependent questions)
+    RAG_PLANNER_TIMEOUT_S: float = 6.0       # planner slower than this → heuristic plan
+    RAG_ARXIV_TIMEOUT_S: float = 6.0         # live ArXiv slower than this → skip it
+    RAG_MAX_TOKENS_ANSWER: int = 2000        # explain / results / compare / discuss
+    RAG_MAX_TOKENS_CODE: int = 8000          # implement intent (reasoning tokens count too)
+    RAG_CONTEXT_CHAR_BUDGET: int = 24000     # ~6k tokens of retrieved evidence per answer
 
     # ── DeepSeek — direct API (Agent 2 reasoning, preferred over HF router) ──
     DEEPSEEK_API_KEY: str = ""

@@ -34,25 +34,33 @@ import uuid
 import json
 import logging
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional, List, AsyncGenerator
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, func, case
 
 from config.settings import settings
 # from ingestion.models import Paper, ChatSession, init_db, get_db
-from ingestion.models import Paper, ChatSession, User, UserActivity, init_db, get_db
+from ingestion.models import Paper, ChatSession, UserActivity, init_db, get_db
 from agents.pipeline import analyze_paper, get_pipeline
-from agents.rag import global_chat, deep_paper_chat
+from agents.rag import global_chat, deep_paper_chat, global_chat_events, deep_chat_events
 from agents.llm_router import sentinel_state, ping_sentinel
 from agents.eval import get_metrics, reset_metrics
+from agents.verdicts import GEM_MAX_HYPE, GEM_MIN_SCORE, is_hidden_gem, is_overhyped
 from ml.embeddings import update_paper_metadata
 
 logger = logging.getLogger(__name__)
+
+# uvicorn's log_level only configures uvicorn's own loggers; without this the
+# app's INFO lines (per-request RAG timings, index builds) never reach the console.
+logging.basicConfig(level=settings.LOG_LEVEL.upper(),
+                    format="%(levelname)s:     %(name)s: %(message)s")
+for _noisy in ("httpx", "httpcore", "chromadb", "sentence_transformers", "urllib3"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 # ── In-memory job store ───────────────────────────────────────────────────────
 jobs: dict = {}  # job_id → {status, paper_id, title, result, error, created_at}
@@ -99,22 +107,20 @@ async def startup():
     #         paper.page_index_pages = None
     #     logger.info(f"[PDFIndex] Cleared embeddings from {len(papers)} papers (session-based memory)")
     
-    # Seed default user if not exists
-    async with get_db() as db:
-        existing_user = await db.get(User, "default_user")
-        if not existing_user:
-            user = User(
-                id="default_user",
-                name="Shaurya",
-                email="shaurya@papersignal.ai",
-                role="Lead ML Engineer",
-                preferences={"theme": "dark", "model_pref": "auto", "alert_threshold": 7.5}
-            )
-            db.add(user)
-            logger.info("[User] Seeded default user Shaurya")
-
     get_pipeline()
     logger.info("[Pipeline] Ready")
+    # Load the embedding model + cross-encoder now, not on the first user question
+    from ml.search_models import warmup
+    from agents.llm_router import prewarm_connections
+    # The server starts accepting requests only once the embedding model and
+    # reranker are loaded (~30 s on a laptop CPU). Measured: a question that
+    # arrived during a background warm-up waited 16 s; after warm-up, <1 s.
+    await asyncio.gather(asyncio.to_thread(warmup), prewarm_connections())
+    # Open the Chroma collections and build the catalogue BM25 index now too.
+    # Measured: lazily on the first global question this added ~4 s.
+    from ml.paper_search import search_local
+    await asyncio.to_thread(search_local, ["warmup"], 3)
+    logger.info("[Models] Ready")
     asyncio.create_task(_sentinel_keepalive())
     logger.info("[Sentinel] Keep-alive task started")
 
@@ -127,6 +133,7 @@ class ChatRequest(BaseModel):
     history:    Optional[List[dict]] = []
     session_id: Optional[str]        = None
     model_pref: str                  = "auto"
+    n_papers:   Optional[int]        = None
 
 
 class DeepChatRequest(BaseModel):
@@ -191,7 +198,61 @@ async def health():
         "deep_indexed_count": len(indexed),
         "pipeline":           "ready",
         "sentinel":           sentinel_state.to_dict(),
+        # What actually answers, so the UI never shows stale model names
+        "models": {
+            "answer":   settings.OPENAI_CHAT_MODEL,
+            "fallback": settings.GROQ_FAST_MODEL,
+            "planner":  settings.GROQ_FAST_MODEL if settings.RAG_PLANNER_PROVIDER == "groq" else settings.OPENAI_CHAT_MODEL,
+        },
+        # The 4-agent analysis pipeline (LangGraph): classifier → scorer → brief → hype
+        "agents": [
+            {"id": "classifier", "name": "Classifier", "does": "Domain, novelty, contributions", "model": settings.GROQ_FAST_MODEL},
+            {"id": "scorer",     "name": "Scorer",     "does": "Five production dimensions → action", "model": settings.DEEPSEEK_MODEL,
+             "fallback": "DeepSeek-R1-Distill-Llama-8B (HF router), then Groq"},
+            {"id": "brief",      "name": "Brief",      "does": "Summary and stack fit", "model": settings.GROQ_FAST_MODEL},
+            {"id": "hype",       "name": "Sentinel",   "does": "Predicted hype (GRPO-tuned)", "model": "Qwen2.5-1.5B + LoRA"},
+        ],
     }
+
+
+# ── Paper map (landing page) ──────────────────────────────────────────────────
+_map_cache: dict = {"count": -1, "points": []}
+
+
+@app.get("/map")
+async def paper_map():
+    """Every catalogued paper as a 3D point: a PCA projection of its MiniLM
+    embedding (the same vectors global search uses), plus its verdict. Papers
+    close together are about similar things. Cached until the catalogue changes."""
+    from ml.embeddings import get_chroma_collection
+    import numpy as np
+
+    col = get_chroma_collection()
+    count = col.count()
+    if _map_cache["count"] != count:
+        res = await asyncio.to_thread(col.get, include=["embeddings"], limit=max(count, 1))
+        ids, emb = res["ids"], np.asarray(res["embeddings"], dtype=np.float32)
+        if len(ids) < 4:
+            return []
+        centred = emb - emb.mean(axis=0)
+        _, _, vt = np.linalg.svd(centred, full_matrices=False)
+        xyz = centred @ vt[:3].T
+        xyz /= np.abs(xyz).max(axis=0) + 1e-9          # each axis to [-1, 1]
+        _map_cache.update({"count": count, "points": [(i, *map(float, v)) for i, v in zip(ids, xyz)]})
+
+    async with get_db() as db:
+        rows = {p.id: p for p in (await db.execute(select(Paper))).scalars().all()}
+    out = []
+    for pid, x, y, z in _map_cache["points"]:
+        p = rows.get(pid)
+        if p is None:
+            continue
+        out.append({"id": pid, "title": p.title, "x": round(x, 4), "y": round(y, 4), "z": round(z, 4),
+                    "domain": p.domain, "action": p.action if p.is_analyzed else None,
+                    "score": p.overall_score, "hype": p.hype_score,
+                    "hidden_gem": is_hidden_gem(p.overall_score, p.hype_score),
+                    "overhyped": is_overhyped(p.overall_score, p.hype_score)})
+    return out
 
 
 @app.get("/sentinel/status")
@@ -499,14 +560,19 @@ async def _save_analysis(paper_id: str, result: dict):
 
 # ── PDF Index ─────────────────────────────────────────────────────────────────
 
+_index_builds: dict[str, asyncio.Task] = {}
+
+
 @app.post("/papers/{paper_id}/index")
-async def build_index(paper_id: str):
+async def build_index(paper_id: str, force: bool = False):
+    """Build the per-paper PDF index. force=true rebuilds an existing index
+    (e.g. after a chunking change)."""
     async with get_db() as db:
         paper = await db.get(Paper, paper_id)
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
 
-    if paper.page_index_built and paper.page_index_doc_id:
+    if paper.page_index_built and paper.page_index_doc_id and not force:
         return {
             "status":   "already_built",
             "doc_id":   paper.page_index_doc_id,
@@ -515,8 +581,20 @@ async def build_index(paper_id: str):
         }
 
     from ml.pdf_indexer import build_paper_index
+    # Single-flight: one build per paper at a time. A second request while a
+    # build runs waits for that build instead of starting another. Two
+    # concurrent builds (React StrictMode fires the indexing effect twice in
+    # development) raced on delete/add of the same chunk ids and left stray
+    # chunks behind (258 stored where one build writes 246).
+    task = _index_builds.get(paper_id)
+    if task is None:
+        task = asyncio.create_task(build_paper_index(paper_id))
+        _index_builds[paper_id] = task
+        task.add_done_callback(lambda _t: _index_builds.pop(paper_id, None))
+    else:
+        logger.info(f"[PDFIndex] {paper_id}: build already running, waiting for it")
     try:
-        index_data = await build_paper_index(paper_id)
+        index_data = await asyncio.shield(task)
     except Exception as e:
         logger.error(f"[PDFIndex] Build failed for {paper_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -594,7 +672,7 @@ async def global_rag_chat(req: ChatRequest):
     result = await global_chat(
         query      = req.message,
         history    = req.history,
-        n_papers   = settings.RAG_TOP_K,
+        n_papers   = req.n_papers or settings.RAG_TOP_K,
         model_pref = req.model_pref,
     )
 
@@ -609,6 +687,60 @@ async def global_rag_chat(req: ChatRequest):
     )
 
     return {**result, "session_id": session_id}
+
+
+# ── Streaming chat (SSE) ──────────────────────────────────────────────────────
+# Real progress events from the RAG engine: status → plan → sources → token… →
+# done. The session is saved when the answer is complete, and its id is sent
+# in the final event so the client can continue the same session.
+
+def _sse(event: dict) -> str:
+    return f"data: {json.dumps(event, default=str)}\n\n"
+
+
+def _sse_response(gen) -> StreamingResponse:
+    return StreamingResponse(gen, media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+async def _stream_chat(events, *, session_id, session_type, paper_id, paper_title, message, history):
+    try:
+        async for ev in events:
+            if ev["type"] == "done":
+                ev["session_id"] = await _save_session(
+                    session_id=session_id, session_type=session_type, paper_id=paper_id,
+                    paper_title=paper_title, message=message, answer=ev.get("answer", ""), history=history,
+                )
+            yield _sse(ev)
+    except Exception as e:
+        logger.error(f"[ChatStream] failed: {e}", exc_info=True)
+        yield _sse({"type": "error", "message": "The answer could not be generated. Please try again."})
+
+
+@app.post("/chat/stream")
+async def global_chat_stream(req: ChatRequest):
+    history = [m for m in (req.history or []) if m.get("role") in ("user", "assistant")]
+    events = global_chat_events(req.message, history, req.n_papers or settings.RAG_TOP_K, req.model_pref)
+    return _sse_response(_stream_chat(events, session_id=req.session_id, session_type="global",
+                                      paper_id=None, paper_title=None, message=req.message, history=history))
+
+
+@app.post("/papers/{paper_id}/chat/deep/stream")
+async def deep_chat_stream(paper_id: str, req: DeepChatRequest):
+    async with get_db() as db:
+        paper = await db.get(Paper, paper_id)
+    if not paper:
+        raise HTTPException(status_code=404, detail="Paper not found")
+    paper_context = {
+        "title": paper.title, "abstract": paper.abstract or "", "overall_score": paper.overall_score or 0,
+        "action": paper.action or "", "stack_fit": paper.stack_fit or "",
+        "score_reasoning": paper.score_reasoning or "",
+    }
+    history = [m for m in (req.history or []) if m.get("role") in ("user", "assistant")]
+    events = deep_chat_events(req.message, paper_id, paper_context, history, req.model_pref)
+    return _sse_response(_stream_chat(events, session_id=req.session_id, session_type="deep",
+                                      paper_id=paper_id, paper_title=paper.title,
+                                      message=req.message, history=history))
 
 
 # ── Sessions ──────────────────────────────────────────────────────────────────
@@ -646,8 +778,8 @@ async def hidden_gems(limit: int = 10):
             select(Paper)
             .where(and_(
                 Paper.is_analyzed    == True,
-                Paper.overall_score  >= 7.0,
-                Paper.hype_score     <= 4.0,
+                Paper.overall_score  >= GEM_MIN_SCORE,
+                Paper.hype_score     <= GEM_MAX_HYPE,
             ))
             .order_by(Paper.overall_score.desc())
             .limit(limit)
@@ -669,17 +801,43 @@ async def hidden_gems(limit: int = 10):
 #         papers = (await db.execute(q)).scalars().all()
 #     return [_paper_to_dict(p) for p in papers]
 
+def _parse_day(day: str) -> str:
+    try:
+        return date.fromisoformat(day).isoformat()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="day must be YYYY-MM-DD")
+
+
+@app.get("/editions")
+async def editions():
+    """
+    The feed as daily editions: one edition per ingest day (UTC). A day holds
+    the daily scrape of new ArXiv submissions (written in one insert) plus any
+    paper analysed by hand that day. Newest first, so editions[0] is "today".
+    """
+    day = func.date(Paper.ingested_at)
+    async with get_db() as db:
+        rows = (await db.execute(
+            select(day, func.count(), func.sum(case((Paper.is_analyzed == True, 1), else_=0)))
+            .group_by(day).order_by(day.desc())
+        )).all()
+    return [{"day": str(d), "papers": n, "analysed": int(a or 0)} for d, n, a in rows if d]
+
+
 @app.get("/analyzed")
-async def analyzed_papers(action: Optional[str] = None, recent: bool = False, limit: int = 50):
+async def analyzed_papers(action: Optional[str] = None, recent: bool = False,
+                          day: Optional[str] = None, limit: int = 50):
     async with get_db() as db:
         q = (
             select(Paper)
             .where(Paper.is_analyzed == True)
             .order_by(Paper.overall_score.desc())
         )
-        if action: 
+        if action:
             q = q.where(Paper.action == action)
-            
+        if day:   # one edition (see /editions)
+            q = q.where(func.date(Paper.ingested_at) == _parse_day(day))
+
         if recent:
             # Get latest ingested_at timestamp
             max_ingest_q = select(Paper.ingested_at).order_by(Paper.ingested_at.desc()).limit(1)
@@ -777,6 +935,8 @@ def _paper_to_dict(paper: Paper, full: bool = False) -> dict:
         "hype_score":          paper.hype_score,
         "hype_reason":         paper.hype_reason,
         "is_analyzed":         paper.is_analyzed,
+        "hidden_gem":          is_hidden_gem(paper.overall_score, paper.hype_score),
+        "overhyped":           is_overhyped(paper.overall_score, paper.hype_score),
         "page_index_built":    paper.page_index_built,
         "page_index_sections": paper.page_index_sections,
         "page_index_pages":    paper.page_index_pages,
@@ -822,10 +982,13 @@ async def _save_session(
 ) -> str:
     async with get_db() as db:
         session = await db.get(ChatSession, session_id) if session_id else None
-        new_messages = history + [
+        turn = [
             {"role": "user",      "content": message},
             {"role": "assistant", "content": answer},
         ]
+        # An existing session is the source of truth: append this turn to it.
+        # (The client only sends a trimmed window of history for context.)
+        new_messages = (list(session.messages or []) if session else list(history)) + turn
         if session:
             session.messages      = new_messages
             session.message_count = len(new_messages) // 2
@@ -847,57 +1010,15 @@ async def _save_session(
     return session.id
 
 
-# ── User Profile & Action Logging System ──────────────────────────────────────
+# ── Activity log ──────────────────────────────────────────────────────────────
 
 async def log_activity(db, action_type: str, details: str, user_id: str = "default_user"):
     act = UserActivity(user_id=user_id, action_type=action_type, details=details)
     db.add(act)
 
-class ProfileUpdateRequest(BaseModel):
-    model_config = {"protected_namespaces": ()}
-    name:        Optional[str]  = None
-    email:       Optional[str]  = None
-    role:        Optional[str]  = None
-    preferences: Optional[dict] = None
-
-@app.get("/user/profile")
-async def get_user_profile(user_id: str = "default_user"):
-    async with get_db() as db:
-        user = await db.get(User, user_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
-        return {
-            "id": user.id,
-            "name": user.name,
-            "email": user.email,
-            "role": user.role,
-            "preferences": user.preferences,
-            "created_at": user.created_at.isoformat()
-        }
-
-@app.post("/user/profile")
-async def update_user_profile(req: ProfileUpdateRequest, user_id: str = "default_user"):
-    async with get_db() as db:
-        user = await db.get(User, user_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
-        if req.name is not None:        user.name = req.name
-        if req.email is not None:       user.email = req.email
-        if req.role is not None:        user.role = req.role
-        if req.preferences is not None: user.preferences = {**user.preferences, **req.preferences}
-        
-        # Log profile update action
-        await log_activity(db, "profile", "Updated user profile settings")
-        return {
-            "status": "success",
-            "name": user.name,
-            "email": user.email,
-            "role": user.role,
-            "preferences": user.preferences
-        }
-
-@app.get("/user/activity")
-async def get_user_activity(limit: int = 20, user_id: str = "default_user"):
+# No accounts yet (see README roadmap): the activity log is one local feed.
+@app.get("/activity")
+async def get_activity(limit: int = 20, user_id: str = "default_user"):
     async with get_db() as db:
         q = (
             select(UserActivity)

@@ -8,7 +8,6 @@ import logging
 from typing import List
 
 import chromadb
-from sentence_transformers import SentenceTransformer
 from sqlalchemy import select
 
 from ingestion.models import Paper, get_db
@@ -18,22 +17,20 @@ logger = logging.getLogger(__name__)
 
 # ── Singletons (lazy-loaded) ──────────────────────────────────────────────────
 
-_encoder: SentenceTransformer | None = None
 _chroma_collection = None
 
 
-def get_encoder() -> SentenceTransformer:
-    global _encoder
-    if _encoder is None:
-        logger.info(f"[Embeddings] Loading model: {settings.EMBEDDING_MODEL}")
-        _encoder = SentenceTransformer(settings.EMBEDDING_MODEL)
-    return _encoder
+def get_encoder():
+    """The process-wide bi-encoder (shared with global and deep chat)."""
+    from ml.search_models import get_encoder as _shared
+    return _shared()
 
 
 def get_chroma_collection():
     global _chroma_collection
     if _chroma_collection is None:
-        client = chromadb.PersistentClient(path=settings.CHROMA_PATH)
+        from ml.search_models import chroma_client
+        client = chroma_client()
         _chroma_collection = client.get_or_create_collection(
             name=settings.CHROMA_COLLECTION,
             metadata={"hnsw:space": "cosine"},
