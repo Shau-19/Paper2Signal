@@ -1,218 +1,89 @@
-import { useState, useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { getPapers, ingestPaper, analyzeAsync } from '../api/client'
+import { useQuery } from '@tanstack/react-query'
+import { X, ArrowRight, CheckCircle2, AlertTriangle } from 'lucide-react'
+import { getPaper, ingestPaper, analyzeAsync, getHealth } from '../api/client'
 import { useStore } from '../store/appStore'
 
-const AGENTS = [
-  { name: 'The Reasoner', desc: 'Domain · novelty · contributions', model: 'Llama-3.3-70b' },
-  { name: 'The Thinker',  desc: '5-dimension production scoring',   model: 'DeepSeek-R1'   },
-  { name: 'The Scribe',   desc: 'Brief · stack fit · action',       model: 'Llama-3.3-70b' },
-  { name: 'The Sentinel', desc: 'GRPO hype detection',              model: 'Local GRPO'    },
-]
+const extractId = (v) => v.match(/(\d{4}\.\d{4,5})/)?.[1] || null
 
-export default function AnalyzeOverlay({ open, onClose }) {
+export default function AnalyzeOverlay({ open, initialId = '', onClose }) {
   const navigate = useNavigate()
   const { addJob, addNotification } = useStore()
-  const [input,    setInput]    = useState('')
-  const [phase,    setPhase]    = useState('idle') // idle | ingesting | submitting | queued | error
-  const [error,    setError]    = useState('')
-  const [infoMsg,  setInfoMsg]  = useState('')
+  const { data: health } = useQuery({ queryKey: ['health'], queryFn: getHealth, staleTime: 60_000 })
+  const [input, setInput] = useState('')
+  const [phase, setPhase] = useState('idle')        // idle | ingesting | queuing | queued | error
+  const [msg, setMsg] = useState('')
+  const box = useRef(null)
 
   useEffect(() => {
-    if (!open) {
-      setTimeout(() => {
-        setInput(''); setPhase('idle'); setError(''); setInfoMsg('')
-      }, 300)
-    }
-  }, [open])
-
-  const extractId = (v) => {
-    const m = v.match(/(\d{4}\.\d{4,5})/)
-    return m ? m[1] : null
-  }
+    // A live-ArXiv source in the research agent opens this with its id filled in
+    if (open) setTimeout(() => { if (initialId) setInput(initialId); box.current?.focus() }, 250)
+    else setTimeout(() => { setInput(''); setPhase('idle'); setMsg('') }, 300)
+  }, [open, initialId])
 
   const run = async () => {
-    if (!input.trim() || phase !== 'idle') return
     const id = extractId(input)
-    if (!id) {
-      setError('Enter a valid ArXiv URL or paper ID (e.g. 2407.08608)')
-      return
-    }
-
-    setError('')
-    let paperId = id
-    let paperTitle = id
-
-    // Step 1 — check DB, auto-ingest if missing
+    if (!id) { setPhase('error'); setMsg('That doesn’t look like an ArXiv link or id. Example: 2407.08608'); return }
+    let paperId = id, title = id
     try {
-      const papers = await getPapers(500)
-      const existing = papers.find(p => p.id === id || p.id.startsWith(id))
-
-      if (!existing) {
-        setPhase('ingesting')
-        setInfoMsg(`Paper not in DB — fetching from ArXiv...`)
-        const ingested = await ingestPaper(id)
-        paperId    = ingested.paper_id
-        paperTitle = ingested.title
-        setInfoMsg(`Ingested: ${paperTitle.substring(0, 50)}...`)
-      } else {
-        paperId    = existing.id
-        paperTitle = existing.title
+      try { const p = await getPaper(id); paperId = p.id; title = p.title }
+      catch (e) {
+        if (e.response?.status !== 404) throw e
+        setPhase('ingesting'); setMsg('Not in the catalogue yet: fetching it from ArXiv…')
+        const ing = await ingestPaper(id); paperId = ing.paper_id; title = ing.title
       }
-    } catch (e) {
-      setPhase('error')
-      setError(e.response?.data?.detail || 'Failed to fetch paper from ArXiv')
-      return
-    }
-
-    // Step 2 — submit async analysis job
-    try {
-      setPhase('submitting')
-      setInfoMsg('Queuing analysis pipeline...')
+      setPhase('queuing'); setMsg('Queuing the four-agent pipeline…')
       const job = await analyzeAsync(paperId)
-
-      // Register job in store — persists across navigation
-      addJob({
-        job_id:   job.job_id,
-        paper_id: paperId,
-        title:    paperTitle,
-        status:   'pending',
-      })
-
-      addNotification({
-        type:    'job_started',
-        title:   paperTitle,
-        paper_id: paperId,
-        job_id:  job.job_id,
-        message: 'Analysis queued — we\'ll notify you when done',
-      })
-
-      setPhase('queued')
-      setInfoMsg(paperTitle)
-
+      addJob({ job_id: job.job_id, paper_id: paperId, title })
+      addNotification({ type: 'job_started', title, paper_id: paperId, job_id: job.job_id, message: 'Analysis queued. You’ll get a notification when it finishes.' })
+      setPhase('queued'); setMsg(title)
     } catch (e) {
-      setPhase('error')
-      setError(e.response?.data?.detail || 'Failed to queue analysis')
+      setPhase('error'); setMsg(e.response?.data?.detail || 'Couldn’t reach the backend. Is the API running on port 8000?')
     }
   }
 
-  const handleDone = () => {
-    onClose()
-    navigate('/app/jobs')
-  }
-
+  const busy = phase === 'ingesting' || phase === 'queuing'
   return (
     <>
-      <div className={`overlay-backdrop${open ? ' open' : ''}`} onClick={phase === 'queued' ? undefined : onClose} />
-      <div className={`overlay-panel${open ? ' open' : ''}`}>
-        <div className="overlay-handle" />
-        <div className="overlay-header">
-          <div>
-            <div className="overlay-title">Analyze a Paper</div>
-            <div style={{fontFamily:'var(--mono)',fontSize:9,color:'var(--text4)',marginTop:2,letterSpacing:'.12em',textTransform:'uppercase'}}>
-              4-Agent Pipeline · Async · Runs in Background
-            </div>
-          </div>
-          <button className="overlay-close" onClick={onClose}>
-            <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" stroke="currentColor" fill="none" strokeWidth="2"/></svg>
-          </button>
+      <div className={`scrim${open ? ' open' : ''}`} onClick={busy ? undefined : onClose} />
+      <div className={`modal${open ? ' open' : ''}`} role="dialog" aria-modal="true" aria-labelledby="analyze-title" aria-hidden={!open}>
+        <div className="spread" style={{ marginBottom: 14 }}>
+          <span className="kicker">Analyze a paper</span>
+          <button className="btn btn-icon sm" onClick={onClose} aria-label="Close"><X size={16} /></button>
         </div>
+        <h2 id="analyze-title" className="poster" style={{ fontSize: 'clamp(2.2rem, 5vw, 3.2rem)', marginBottom: 12 }}>Score it for <span className="accent">production</span></h2>
 
-        <div className="overlay-body" style={{padding:'20px 20px 28px'}}>
-
-          {/* Input */}
-          {phase === 'idle' || phase === 'error' ? (
-            <div style={{marginBottom:20}}>
-              <div style={{fontFamily:'var(--mono)',fontSize:8.5,color:'var(--text4)',letterSpacing:'.1em',textTransform:'uppercase',marginBottom:7}}>
-                ArXiv URL or Paper ID
-              </div>
-              <div style={{display:'flex',gap:8}}>
-                <input
-                  className="input"
-                  placeholder="https://arxiv.org/abs/2407.08608  or  2407.08608"
-                  value={input}
-                  onChange={e => { setInput(e.target.value); setError('') }}
-                  onKeyDown={e => e.key === 'Enter' && run()}
-                  autoFocus
-                />
-                <button className="btn btn-primary" onClick={run} style={{flexShrink:0}}>
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{width:11,height:11}}>
-                    <polygon points="5 3 19 12 5 21 5 3"/>
-                  </svg>
-                  Run
-                </button>
-              </div>
-              {error && <div style={{fontSize:11.5,color:'var(--red)',marginTop:7}}>{error}</div>}
-              <div style={{fontSize:11,color:'var(--text4)',marginTop:8,lineHeight:1.6}}>
-                Papers not in DB are automatically fetched from ArXiv.
-              </div>
+        {phase === 'queued' ? (
+          <div className="stack" style={{ gap: 14 }}>
+            <div className="banner"><CheckCircle2 size={18} className="v-adopt" /><span>Queued: <b>{msg}</b></span></div>
+            <div className="row"><button className="btn btn-primary" onClick={() => { onClose(); navigate('/app/jobs') }}>Watch progress <ArrowRight size={16} /></button>
+              <button className="btn btn-ghost" onClick={() => { setPhase('idle'); setInput(''); setMsg('') }}>Analyze another</button></div>
+          </div>
+        ) : (
+          <form className="stack" style={{ gap: 12 }} onSubmit={e => { e.preventDefault(); run() }}>
+            <label htmlFor="arxiv-in" className="muted" style={{ fontSize: 'var(--t-sm)' }}>ArXiv link or id</label>
+            <div className="row">
+              <input id="arxiv-in" ref={box} className="input num" value={input} onChange={e => { setInput(e.target.value); if (phase === 'error') setPhase('idle') }}
+                     placeholder="https://arxiv.org/abs/2407.08608" disabled={busy} />
+              <button className="btn btn-primary" type="submit" disabled={busy || !input.trim()}>{busy ? <span className="spinner" /> : 'Analyze'}</button>
             </div>
-          ) : null}
+            {phase === 'error' && <div className="banner err"><AlertTriangle size={16} /> {msg}</div>}
+            {busy && <p className="muted" role="status">{msg}</p>}
+          </form>
+        )}
 
-          {/* Progress states */}
-          {(phase === 'ingesting' || phase === 'submitting') && (
-            <div style={{padding:'28px 0',textAlign:'center'}}>
-              <div className="spinner" style={{width:24,height:24,margin:'0 auto 16px'}}/>
-              <div style={{fontSize:13,color:'var(--text2)',marginBottom:6}}>
-                {phase === 'ingesting' ? 'Fetching from ArXiv...' : 'Queuing pipeline...'}
+        <div className="stack" style={{ gap: 8, marginTop: 22 }}>
+          <span className="kicker">The pipeline (LangGraph)</span>
+          {(health?.agents || []).map((a, i) => (
+            <div key={a.id} className="row card" style={{ padding: '10px 14px', gap: 12 }}>
+              <span className="num accent" style={{ fontWeight: 600 }}>{i + 1}</span>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <b style={{ fontSize: 'var(--t-sm)' }}>{a.name}</b> <span className="muted" style={{ fontSize: 'var(--t-sm)' }}>· {a.does}</span>
               </div>
-              <div style={{fontSize:11,color:'var(--text4)',fontFamily:'var(--mono)'}}>{infoMsg}</div>
+              <span className="tag">{a.model.split('/').pop()}</span>
             </div>
-          )}
-
-          {/* Queued success state */}
-          {phase === 'queued' && (
-            <div style={{padding:'8px 0'}}>
-              <div style={{
-                background:'var(--sg-p)',border:'1px solid var(--sg-bd)',
-                borderRadius:'var(--radius-lg)',padding:'16px',marginBottom:16
-              }}>
-                <div style={{display:'flex',alignItems:'center',gap:10,marginBottom:10}}>
-                  <div style={{
-                    width:32,height:32,borderRadius:'50%',
-                    background:'var(--sg-b)',display:'flex',alignItems:'center',
-                    justifyContent:'center',fontSize:14,flexShrink:0
-                  }}>✓</div>
-                  <div>
-                    <div style={{fontSize:13,fontWeight:600,color:'var(--sg-b)'}}>Analysis Queued</div>
-                    <div style={{fontSize:11,color:'var(--text3)',marginTop:2}}>Running in background — browse freely</div>
-                  </div>
-                </div>
-                <div style={{fontSize:12,color:'var(--text2)',lineHeight:1.5,padding:'8px 0',borderTop:'1px solid var(--sg-bd)'}}>
-                  {infoMsg}
-                </div>
-              </div>
-
-              {/* Agent pipeline — all show as queued */}
-              <div style={{marginBottom:16}}>
-                {AGENTS.map((agent, i) => (
-                  <div key={i} className="agent-row">
-                    <div className="agent-num" style={{
-                      background:'var(--surface3)',color:'var(--text4)',
-                      border:'1px solid var(--border)'
-                    }}>{i + 1}</div>
-                    <div style={{flex:1}}>
-                      <div className="agent-name">{agent.name}</div>
-                      <div className="agent-desc">{agent.desc}</div>
-                    </div>
-                    <div style={{textAlign:'right',flexShrink:0}}>
-                      <div style={{fontFamily:'var(--mono)',fontSize:8.5,color:'var(--text4)',marginBottom:2}}>{agent.model}</div>
-                      <span className="agent-status" style={{color:'var(--text4)'}}>Queued</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div style={{display:'flex',gap:8}}>
-                <button className="btn btn-primary" onClick={handleDone} style={{flex:1,justifyContent:'center'}}>
-                  View Job Queue →
-                </button>
-                <button className="btn btn-ghost" onClick={onClose} style={{flex:1,justifyContent:'center'}}>
-                  Continue Browsing
-                </button>
-              </div>
-            </div>
-          )}
+          ))}
         </div>
       </div>
     </>
