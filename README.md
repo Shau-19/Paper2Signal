@@ -119,8 +119,8 @@ Abstract Input
                                │
                                ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│  Agent 2 — The Scorer (DeepSeek-R1)                               │
-│  Model: DeepSeek-R1-Distill-Llama-8B via HF Router                 │
+│  Agent 2 — The Scorer (DeepSeek)                                  │
+│  Model: DeepSeek API (DEEPSEEK_MODEL) → R1-Distill-8B (HF) → Groq  │
 │  Output: overall_score, reproducibility, compute_cost,             │
 │          latency, adoption, reasoning                              │
 │  Corrections applied (deterministic calibration layer):            │
@@ -275,108 +275,59 @@ ArXiv API (6-hour poll)
 
 ---
 
-## PDF Indexer & Hybrid RAG System
+## Chat: Planned, Hybrid RAG (global + deep paper chat)
 
-When a user clicks "Index PDF," the system builds a local, per-paper knowledge base. All retrieval is local — zero API cost per query.
+Two chats share one engine. **Global chat** searches every ingested paper (plus live ArXiv when needed); **deep chat** searches one paper's full PDF after the user clicks "Index PDF". Both stream real progress and tokens over SSE. Full rationale, rejected alternatives and every measurement: **[RAG_DESIGN.md](RAG_DESIGN.md)**.
 
 <img src="diagrams/3_RAG_Pipeline.png" width="850"/>
 
 <details>
-<summary>ASCII fallback</summary>
+<summary>ASCII version (current pipeline)</summary>
 
-### Index Build Pipeline
-
-```
-ArXiv PDF
-    │
-    ▼
-PyMuPDF extraction
-    ├── Text blocks (paragraph-aware, PyMuPDF native boundaries)
-    │       • Noise filter: page numbers, artifacts, short stubs
-    │       • Section header detection via regex
-    │       • 50-word overlap between adjacent chunks (continuity)
-    │       • Figure caption tagging (Fig. N, Table N)
-    │       • Math detection ($, \frac, ∑, →)
-    └── Table extraction (structured rows)
-
-    ▼
-Two storage layers per section
-    ├── Paragraph chunks  → exact retrieval (specific facts)
-    └── Section summaries → reasoning layer (overview questions)
-
-    ▼
-ChromaDB (separate collection per index version)
-    • Embedding text: labeled  [Section | Page N | MATH]
-    • LLM context text: clean  (no label artifacts — prevents context leakage)
-    • Overlap context: raw_text_ctx  (50-word prefix)
-```
-
-### Retrieval Pipeline (per query)
+### Index build (deep chat, once per paper)
 
 ```
-User Query
-    │
-    ▼
-Intent Classification (weighted scoring, not first-match regex)
-    • formula / math / implement / results / compare / explain / short / discuss
-    • Each pattern contributes a score; highest-scoring intent wins
-    • Drives: chunk count, sub-query decomposition, response length, model choice
-    │
-    ▼
-Query Decomposition (intent-aware)
-    • "implement" intent → 4-6 sub-queries (architecture, forward pass,
-    │   pseudocode, hyperparameters — implementation detail is scattered
-    │   across Methods/Appendix, a single query rarely surfaces all of it)
-    • "math" intent → derivation + objective-function sub-queries
-    │
-    ▼
-Semantic Search (ChromaDB bi-encoder) — fetch 3× candidates
-    +
-BM25 Keyword Search (in-memory) — same candidate pool
-    │   Critical for exact term matching (model names, equations) that
-    │   semantic search alone misses
-    ▼
-Reciprocal Rank Fusion (RRF, k=60)
-    + Boosts:
-      • Named entity boost for CamelCase/ACRONYM queries
-      • Numbered-list boost for problem/contribution/limitation queries
-      • Figure-caption boost for figure/diagram/table queries
-    │
-    ▼
-Cross-encoder Reranking
-    • Model: cross-encoder/ms-marco-MiniLM-L-6-v2
-    • Bi-encoder embeds query/chunk independently (fast, coarse);
-      cross-encoder reads both together (slow, precise) — rerank top
-      candidates only, so cost stays bounded
-    │
-    ▼
-Sort by section order → context reads like the paper
-    │
-    ▼
-LLM Generation (intent-routed model selection)
-    • formula/math/implement → OpenAI GPT-4o-mini (precision on code/LaTeX)
-    • explain/results/compare → Groq (speed)
-    • Response length calibrated per intent (formula: terse; implement:
-      full runnable code; short: 1-2 sentences)
-    │
-    ▼
-Confidence Check
-    • Keyword-overlap check between answer and retrieved context
-    • Low overlap → appends a "verify against the paper" note rather
-      than presenting the answer as fully grounded
+ArXiv PDF ─► PyMuPDF
+   ├── text blocks: noise filter · headings (short standalone blocks, numbered or known
+   │     names; checked before the noise filter) · bibliography entries dropped
+   │     · 50-word overlap kept separately · captions / math / numbered lists tagged
+   ├── tables: only on pages that mention "Table N", within a 30 s budget
+   └── one overview chunk per section (first ~500 words)
+ChromaDB: labelled text "[Section | Page N | MATH]" is embedded; clean text is what the LLM sees
+```
+
+### Per question
+
+```
+question ──┬─► PLAN (strict JSON schema; Groq gpt-oss-120b, gpt-6-luna fallback)
+           │     intent · single | parallel | sequential · 1–3 self-contained sub-questions
+           │     global: SQL route (hidden gems, top scored, overhyped…) · live-ArXiv flag + key phrases
+           └─► speculative retrieval on the raw question, in parallel with planning
+RETRIEVE  dense (HNSW) + BM25 over the WHOLE paper/catalogue ─► pool (each retriever's top half + RRF)
+          ─► cross-encoder (MiniLM-L-4), one batched pass for all sub-questions
+          sequential → one bridge hop: rewrite sub-question 2 with names found by hop 1
+SELECT    round-robin across sub-questions · dedupe · char budget · reading order · [p.N · Section] labels
+GENERATE  gpt-6-luna streamed; reasoning effort none (lookups) / low (code, maths, multi-part)
+CHECK     ```python blocks must pass ast.parse (1 repair call otherwise) · truncation reported
+          · keyword-overlap grounding note (a proxy, not entailment)
 ```
 
 </details>
 
-### Retrieval Quality
+### What was measured
 
-| Metric | Value |
-|--------|-------|
-| Mean Precision@5 (global search, 5 test queries) | **0.80** |
-| Formula accuracy (manual spot-check) | verified correct |
-| Context leakage | eliminated (clean/labeled text split) |
-| Chunk overlap | 50-word sliding window |
-| Figure context | caption extraction without a vision API |
+| Measurement | Result |
+|---|---|
+| BM25 over the whole paper vs only over dense's top 30 (8 questions, same reranker) | mean top-8 cross-encoder relevance **0.42 → 0.50**, no question worse; 27 of 64 top passages found only by BM25 |
+| Bibliography filtering (99-page survey) | 771 reference-list chunks removed, all on the bibliography pages; they had ranked #1 for dataset questions |
+| PDF re-index time (99 pages) | **435 s → 119 s** (table detection time-boxed) |
+| First deep-chat question after startup | **20 s → 2.3 s** to first token (models warmed before the server accepts requests) |
+| Planner (Groq vs gpt-6-luna) | 0.66–1.1 s vs 1.7–3.8 s, both schema-valid |
+| Reranker L-4 vs L-6 | 62 vs 93 ms per pair, 91% top-8 agreement |
+| Typical time to first token (warm) | 2.1–3.3 s; ~4.4 s for code answers |
+| Generated code | every ```python block syntax-checked; the sample smoke test ran |
+
+These are small, honest samples on a laptop CPU, scored by the same cross-encoder that ranks results — see the caveats in [RAG_DESIGN.md](RAG_DESIGN.md). An earlier "Precision@5 = 0.80" figure came from 5 queries judged by keyword overlap on `/search` only; it is not a measure of this pipeline.
 
 ---
 
@@ -441,10 +392,10 @@ Measured on the live system (254+ ingested papers, 60+ analyzed at time of last 
 | Hype model accuracy (10-paper hand-labeled test set) | **100%** |
 | Hype score std deviation | **2.79** (high discrimination — not defaulting to mid-range) |
 | Hype score range | 1.0 – 9.0 |
-| RAG Precision@5 | **0.64–0.80** (varies by query set / DB size at run time) |
+| Deep-chat retrieval (BM25 over whole paper) | mean top-8 cross-encoder relevance 0.42 → 0.50 on 8 questions (see RAG_DESIGN.md) |
 | Scoring consistency (2-run delta) | **±0.5** |
 | Score range (live DB) | 2.5 – 9.0 |
-| Global chat latency | ~2100ms |
+| Chat time to first token (warm) | 2.1–3.3 s; ~4.4 s for code |
 | Semantic search latency | ~300ms |
 | PDF index build time | ~20–60s |
 | Sentinel inference (CPU) | ~20s |
@@ -467,7 +418,7 @@ This runs 5 evaluation suites against the live backend and Sentinel model: hype-
 | Database | SQLite + SQLAlchemy async |
 | Vector store | ChromaDB (persistent) |
 | Embeddings | sentence-transformers/all-MiniLM-L6-v2 |
-| Reranker | cross-encoder/ms-marco-MiniLM-L-6-v2 |
+| Reranker | cross-encoder/ms-marco-MiniLM-L-4-v2 (measured choice, see RAG_DESIGN.md) |
 | Clustering | UMAP + HDBSCAN + scikit-learn TF-IDF |
 | PDF extraction | PyMuPDF (fitz) |
 
@@ -475,20 +426,24 @@ This runs 5 evaluation suites against the live backend and Sentinel model: hype-
 | Agent | Model | Provider |
 |-------|-------|----------|
 | Classifier (Agent 1) | openai/gpt-oss-120b | Groq |
-| Scorer (Agent 2) | DeepSeek-R1-Distill-Llama-8B | HF Router |
+| Scorer (Agent 2) | `DEEPSEEK_MODEL` (DeepSeek API), then DeepSeek-R1-Distill-Llama-8B, then gpt-oss-120b | DeepSeek → HF Router → Groq |
 | Scribe (Agent 3) | openai/gpt-oss-120b | Groq |
 | Hype/Sentinel (Agent 4) | Qwen2.5-1.5B + LoRA (GRPO) | Local / HF Space fallback |
-| Deep chat (default) | openai/gpt-oss-120b | Groq |
-| Deep chat (math/code) | GPT-4o-mini | OpenAI |
+| Chat query planner | openai/gpt-oss-120b (strict JSON schema) | Groq, gpt-6-luna fallback |
+| Chat answers (global + deep) | gpt-6-luna, streamed | OpenAI, Groq fallback |
 | Every agent | — | Has an explicit fallback chain |
 
 ### Frontend
 | Component | Technology |
 |-----------|-----------|
-| Framework | React + Vite |
-| State | Zustand |
-| Routing | React Router |
-| Chat | SSE streaming |
+| Framework | React 19 + Vite |
+| State / data | Zustand (local library) + TanStack Query |
+| Design | Swell Club palette (navy / sand / tangerine), dark and light; Big Shoulders Display, Instrument Sans, JetBrains Mono; 3D tiles |
+| Motion | GSAP intro timelines and staggered tiles; CSS scroll reveals; follows the OS reduced-motion setting, with a toggle in the nav |
+| 3D | three.js paper map on the landing page: every paper as a point (PCA of its search embedding, `/map`), coloured by verdict |
+| Answers | react-markdown + GFM tables + KaTeX maths; `[[page:N]]` citations are chips that move the PDF to that page; no raw HTML from the model is rendered |
+| Chat | SSE streaming with live stage, the multi-hop plan, sources and timings |
+| Icons | lucide-react |
 
 ### Training
 | Component | Technology |
@@ -510,10 +465,14 @@ Paper2Signal/
 │   ├── agents/
 │   │   ├── pipeline.py          # LangGraph 4-agent pipeline
 │   │   ├── llm_router.py        # Multi-provider LLM routing + fallback chains
-│   │   ├── rag.py                # Hybrid RAG engine (global + deep chat)
+│   │   ├── rag.py                # Hybrid RAG engine (global + deep chat, SSE events)
+│   │   ├── planner.py            # LLM query planner (single / parallel / multi-hop) + deterministic checks
+│   │   ├── verdicts.py           # Hidden-gem / overhyped rules, defined once
 │   │   └── guardrails.py         # Schema, score, grounding validators
 │   ├── ml/
-│   │   ├── pdf_indexer.py        # PDF extraction + hybrid retrieval
+│   │   ├── pdf_indexer.py        # PDF extraction (headings, tables, captions) + hybrid retrieval
+│   │   ├── paper_search.py       # Catalogue search, SQL score lists, live ArXiv (rate-limited)
+│   │   ├── search_models.py      # Shared encoder, cross-encoder, BM25, RRF, Chroma client
 │   │   ├── embeddings.py         # ChromaDB embedding pipeline
 │   │   ├── clustering.py         # UMAP + HDBSCAN
 │   │   └── velocity.py           # GitHub + citation velocity
@@ -527,15 +486,23 @@ Paper2Signal/
 │   ├── scheduler.py                # APScheduler background pipeline
 │   ├── bulk.py                     # Parallel batch analyzer
 │   ├── metrics.py                  # Evaluation suite (5 metrics, reproducible)
+│   ├── tests/test_rag_units.py     # 28 unit tests, no models or keys needed
 │   └── req.txt                     # Python dependencies
 ├── diagrams/                       # Architecture diagram sources + exports
-└── frontend/
-    └── src/
-        ├── Today.jsx           # Main feed
-        ├── Explore.jsx         # Paper browser
-        ├── ReadChat.jsx        # PDF viewer + deep chat
-        ├── Analyze.jsx         # Analysis streaming
-        └── Chat.jsx            # Global RAG chat
+└── frontend/src/
+    ├── App.jsx                 # Shell: sidebar (Feed / Research / Yours), routes, job poller, research-agent state
+    ├── styles/global.css       # Design system: tokens (dark/light), 3D tiles, chat, markdown
+    ├── ui/                     # Shared: Markdown (citations, KaTeX, code), PaperMap (three.js),
+    │                           #   useChatStream (SSE), verdict badges, model picker
+    └── pages/
+        ├── Landing.jsx         # three.js paper map, GSAP intro, pipeline + RAG explainers
+        ├── Today.jsx           # Daily editions (one per ingest day) as a ranked list; edition switcher
+        ├── Ask.jsx             # Research agent: catalogue + live ArXiv, sources rail, Analyze for live papers
+        ├── Explore.jsx         # Searchable list, themes
+        ├── ReadChat.jsx        # PDF viewer + deep chat (page-jump citations)
+        ├── Library.jsx         # Saved papers, snippets, sessions, activity
+        ├── Jobs.jsx            # Analysis runs
+        └── Analyze.jsx         # Queue a paper for the 4-agent pipeline
 ```
 
 ---
@@ -556,6 +523,35 @@ Semantic search fails on exact named-entity queries. Asking "what problems does 
 
 **Why does the hype agent refuse to fall back to a generic LLM?**
 Every other agent in this system has a fallback chain, because a slightly-worse answer is still useful. The hype agent is the deliberate exception: a generic LLM asked to predict community hype defaults to mid-range guesses indistinguishable from noise. Returning `None` and surfacing that clearly is more honest — and more useful downstream — than returning a confident-looking number with no signal behind it.
+
+---
+
+## Status & Limitations
+
+What works end to end today, and where the edges are:
+
+- **Single user, local.** There are no accounts (see the roadmap below). Saved papers and code snippets live in the browser's localStorage; chat sessions and the activity log are in SQLite and are shared by whoever uses the instance.
+- **Daily scrape, on-demand scoring.** `/pipeline/run` scrapes the day's ArXiv submissions, embeds and clusters them; it does not run the four agents. Papers are scored by `bulk.py` or one at a time with *Analyze*, so an edition on Today shows "N ingested but not scored yet" until that runs.
+- **Deep chat needs the PDF indexed.** Until you click *Index full PDF* (10–60 s per paper, about 2 min for a 100-page survey), paper chat answers from the abstract and says so in the UI.
+- **PDF structure is heuristic.** Section headings and tables are reconstructed with rules (numbering, ToC lines, table headers and captions); they were checked on a 99-page survey and a 23-page paper. Two-level table headers can lose structure; figure axis labels are still indexed as text.
+- **Live ArXiv is rate-limited.** The client keeps to ArXiv's one-request-per-3-seconds rule and pauses live search for 10 minutes after a refusal; while paused, answers say only the catalogue was searched.
+- **Code answers are syntax-checked, not run.** Every Python block is parsed (`ast.parse`) and repaired once if broken; anything the paper does not specify is marked `# ASSUMPTION:`.
+- **Retrieval runs on CPU.** One retrieval pass (embed, Chroma, BM25, 16 cross-encoder pairs) takes ~0.5 s here and roughly twice that on a laptop.
+- **Evaluation sets are small.** The RAG and Sentinel numbers come from hand-built sets (see Evaluation and RAG_DESIGN.md), not from a public benchmark.
+
+---
+
+## Roadmap: Accounts
+
+Accounts were removed rather than faked: the old profile page was one hard-coded user with a made-up email. Building them properly:
+
+1. **Sign-in:** OAuth 2.0 / OpenID Connect with GitHub or Google (Authlib or fastapi-users), authorization-code flow with PKCE. No passwords are stored.
+2. **Sessions:** an opaque session id in an `HttpOnly`, `Secure`, `SameSite=Lax` cookie, with server-side session rows (revocable), plus a CSRF token on state-changing requests.
+3. **Data model:** a `users` table (`id`, `provider`, `provider_sub`, `email`, `created_at`) and a `user_id` foreign key on `chat_sessions`, `user_activity`, and new `saved_papers` / `snippets` tables (moved out of localStorage), plus per-user preferences (stack, alert threshold, default model).
+4. **Authorization:** the paper catalogue and analyses stay shared; chat history, library and preferences are filtered by `user_id` in every query.
+5. **Cost control:** per-user rate limits on chat and analysis, since both call paid LLMs.
+6. **Storage:** move from SQLite to PostgreSQL (`asyncpg` is already in `req.txt`) with Alembic migrations; existing anonymous sessions are archived.
+7. **Privacy:** keep only the profile fields needed; a delete-account endpoint removes the user's rows.
 
 ---
 
